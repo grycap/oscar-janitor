@@ -9,7 +9,7 @@
 # asynchronous invocation. This script specifically looks for:
 #
 # 1. Completed invocation jobs (the main cause of garbage accumulation in OSCAR if no TTL is configured)
-# 2. Residual pods (Completed/Failed/Evicted) from those jobs
+# 2. Residual pods (Completed/Failed/Evicted) from those jobs, and unhealthy pods stuck in CrashLoopBackOff
 # 3. Orphaned service ConfigMaps (without a Deployment/Job referencing them)
 # 4. Synchronous invocation Deployments/Services without an associated Service ConfigMap
 # 5. Knative revisions that are no longer the latest in their configuration
@@ -32,6 +32,7 @@ MANAGER_NS="oscar"
 KCTX=""
 OUTPUT_DIR=""
 STALE_JOB_DAYS=3
+CRASHLOOP_RESTART_THRESHOLD=5
 API_URL=""
 API_USER=""
 API_PASS=""
@@ -57,6 +58,7 @@ Options:
   -c, --context CTX             Kubeconfig context
   -d, --output-dir DIR          Output directory
   -j, --stale-job-days N        Number of days to consider an invocation job "old" (default: 3)
+  -r, --crashloop-threshold N   Minimum restartCount to flag a pod as CrashLoopBackOff (default: 5)
   -a, --api-url URL             Manager URL to cross-reference with /system/servicess
   -u, --api-user USER           OSCAR Manager basic-auth username
   -p, --api-pass PASS           OSCAR Manager basic-auth password
@@ -73,6 +75,7 @@ Configuration file (--config), JSON format, all fields optional:
     "manager_namespace": "oscar",
     "context": "",
     "stale_job_days": 3,
+    "crashloop_restart_threshold": 5,
     "output_dir": "",
     "emit_json": true,
     "api": { "url": "", "user": "", "pass": "" },
@@ -119,6 +122,7 @@ load_config() {
   v=$(jq -r '.manager_namespace // empty' "$f");     [[ -n "$v" ]] && MANAGER_NS="$v"
   v=$(jq -r '.context // empty' "$f");               [[ -n "$v" ]] && KCTX="$v"
   v=$(jq -r '.stale_job_days // empty' "$f");        [[ -n "$v" ]] && STALE_JOB_DAYS="$v"
+  v=$(jq -r '.crashloop_restart_threshold // empty' "$f"); [[ -n "$v" ]] && CRASHLOOP_RESTART_THRESHOLD="$v"
   v=$(jq -r '.output_dir // empty' "$f");            [[ -n "$v" ]] && OUTPUT_DIR="$v"
   v=$(jq -r 'if .emit_json == false then "false" else empty end' "$f"); [[ -n "$v" ]] && EMIT_JSON=false
   v=$(jq -r '.api.url // empty' "$f");               [[ -n "$v" ]] && API_URL="$v"
@@ -146,6 +150,7 @@ while [[ $# -gt 0 ]]; do
     -c|--context) KCTX="$2"; shift 2 ;;
     -d|--output-dir) OUTPUT_DIR="$2"; shift 2 ;;
     -j|--stale-job-days) STALE_JOB_DAYS="$2"; shift 2 ;;
+    -r|--crashloop-threshold) CRASHLOOP_RESTART_THRESHOLD="$2"; shift 2 ;;
     -a|--api-url) API_URL="$2"; shift 2 ;;
     -u|--api-user) API_USER="$2"; shift 2 ;;
     -p|--api-pass) API_PASS="$2"; shift 2 ;;
@@ -261,20 +266,36 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Residual Pods of those Jobs (Completed/Failed/Evicted)
+# 2. Residual Pods of those Jobs (Completed/Failed/Evicted), plus pods stuck
+#    in CrashLoopBackOff (phase stays "Running" so it needs its own check
+#    against containerStatuses[].state.waiting.reason instead of .status.phase)
 # ---------------------------------------------------------------------------
 if $DO_PODS; then
-  echo "-> Checking residual Pods in $SVC_NS..."
-  while IFS=$'\t' read -r name phase reason; do
+  echo "  -> Checking residual/unhealthy Pods in $SVC_NS..."
+  while IFS=$'\t' read -r name phase reason restarts waiting_reason; do
     [[ -z "$name" ]] && continue
+    [[ "$reason" == "-" ]] && reason=""
+    [[ "$waiting_reason" == "-" ]] && waiting_reason=""
+    restarts="${restarts:-0}"
     if [[ "$phase" == "Failed" || "$reason" == "Evicted" || "$phase" == "Succeeded" ]]; then
       add_finding "Residual invocation Pod ($phase${reason:+/$reason})" "$SVC_NS" "pod/$name" \
         "Terminated Pod from an OSCAR execution that still exists" \
         "kubectl delete pod $name -n $SVC_NS"
+    elif [[ "$waiting_reason" == "CrashLoopBackOff" && "$restarts" -ge "$CRASHLOOP_RESTART_THRESHOLD" ]]; then
+      add_finding "Pod stuck in CrashLoopBackOff" "$SVC_NS" "pod/$name" \
+        "restartCount=$restarts -- the service/invocation behind this pod is failing repeatedly, check logs before deciding whether to fix or remove it" \
+        "kubectl logs $name -n $SVC_NS --previous; kubectl describe pod $name -n $SVC_NS"
     fi
-  done < <($KCTL get pod -n "$SVC_NS" -o json 2>/dev/null | jq -r '.items[] | [.metadata.name, .status.phase, (.status.reason // "")] | @tsv')
+  done < <($KCTL get pod -n "$SVC_NS" -o json 2>/dev/null | jq -r '
+      .items[] | [
+        .metadata.name,
+        .status.phase,
+        (.status.reason // "-"),
+        ([.status.containerStatuses[]?.restartCount // 0] | add // 0 | tostring),
+        ([.status.containerStatuses[]?.state.waiting.reason // empty] | first // "-")
+      ] | @tsv')
 else
-  echo "  -> [omitted] Residual Pods (disabled by config/--checks)"
+  echo "  -> [omitted] Residual/unhealthy Pods (disabled by config/--checks)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -402,6 +423,7 @@ CATEGORIES=$(cut -f1 "$FINDINGS" | sort -u)
   [[ -n "$CONFIG_FILE" ]] && echo "Config: $CONFIG_FILE"
   echo "OSCAR API cross-check: $($HAS_API_LIST && echo 'yes' || echo 'no (use -a/-u/-p to enable it)')"
   echo "Active checks: jobs=$DO_JOBS pods=$DO_PODS configmaps=$DO_CONFIGMAPS deploy_svc=$DO_DEPLOY_SVC knative=$DO_KNATIVE pvcs=$DO_PVCS"
+  echo "CrashLoopBackOff restart threshold: $CRASHLOOP_RESTART_THRESHOLD"
   echo "Total findings: **$TOTAL_FINDINGS**"
   echo
   echo "| Category | Count |"
@@ -465,6 +487,7 @@ if $EMIT_JSON; then
     --arg config_file "$CONFIG_FILE" \
     --argjson has_api_list "$($HAS_API_LIST && echo true || echo false)" \
     --argjson stale_job_days "$STALE_JOB_DAYS" \
+    --argjson crashloop_restart_threshold "$CRASHLOOP_RESTART_THRESHOLD" \
     --argjson checks "$(jq -n \
         --argjson jobs "$DO_JOBS" --argjson pods "$DO_PODS" \
         --argjson configmaps "$DO_CONFIGMAPS" --argjson deploy_svc "$DO_DEPLOY_SVC" \
@@ -481,6 +504,7 @@ if $EMIT_JSON; then
       config_file: (if $config_file == "" then null else $config_file end),
       api_cross_check: $has_api_list,
       stale_job_days: $stale_job_days,
+      crashloop_restart_threshold: $crashloop_restart_threshold,
       checks: $checks,
       total_findings: $total,
       summary_by_category: $summary,

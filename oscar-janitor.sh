@@ -190,7 +190,7 @@ $KCTL get ns "$SVC_NS" >/dev/null 2>&1 || { echo "ERROR: namespace does not exis
 
 mkdir -p "$OUTPUT_DIR"
 REDUCED="$OUTPUT_DIR/reduced-report.md"
-EXTENDED="$OUTPUT_DIR/exteded-reporte.md"
+EXTENDED="$OUTPUT_DIR/extended-reporte.md"
 JSON_OUT="$OUTPUT_DIR/report.json"
 COMMANDS="$OUTPUT_DIR/cleanup-commands.sh"
 FINDINGS="$OUTPUT_DIR/.findings.tsv"

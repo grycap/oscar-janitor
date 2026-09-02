@@ -1,0 +1,21 @@
+{
+  "services_namespace": "oscar-svc",
+  "manager_namespace": "oscar",
+  "context": "",
+  "stale_job_days": 3,
+  "output_dir": "",
+  "emit_json": true,
+  "api": {
+    "url": "",
+    "user": "",
+    "pass": ""
+  },
+  "checks": {
+    "jobs": true,
+    "pods": true,
+    "configmaps": true,
+    "deploy_svc": true,
+    "knative": true,
+    "pvcs": true
+  }
+}

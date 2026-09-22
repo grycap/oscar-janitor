@@ -1,0 +1,12 @@
+oscar-janitor-controller/
+├── src/oscar_janitor/
+│   ├── config.py       # env vars, equivalent to bash flags/--config
+│   ├── checks.py       # the same 5 checks ported to kubernetes-client Python
+│   ├── reconcile.py     # agrega findings + decide dry-run vs enforce
+│   └── handlers.py      # entrypoint kopf: timer + delete handlers
+├── deploy/
+│   ├── rbac.yaml         # ServiceAccount + ClusterRole + ClusterRoleBinding
+│   └── deployment.yaml   # Deployment configured by env vars
+├── Dockerfile
+├── requirements.txt      # kopf + kubernetes client
+└── README.md             # Bash design and mapping table → controller

@@ -1,0 +1,9 @@
+# Instance of ClusterKopfPeering (CRD defined in kopf-peering-crd.yaml,
+# apply that one first). This is what the --peering=oscar-janitor flag
+# points to: with >1 replica, kopf uses this object to elect a single
+# active leader that actually processes events; the others stand by and
+# take over if the leader's lease lapses.
+apiVersion: kopf.dev/v1
+kind: ClusterKopfPeering
+metadata:
+  name: oscar-janitor

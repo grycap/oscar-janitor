@@ -1,0 +1,131 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oscar-janitor-controller
+  namespace: oscar
+spec:
+  replicas: 2  # >1 requires the ClusterKopfPeering leader election (deploy/kopf-peering.yaml)
+  selector:
+    matchLabels:
+      app: oscar-janitor-controller
+  template:
+    metadata:
+      labels:
+        app: oscar-janitor-controller
+    spec:
+      serviceAccountName: oscar-janitor-controller
+      # Spread replicas across nodes so a single node failure can't take
+      # down every leader-election candidate at once.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: oscar-janitor-controller
+                topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          image: oscar-janitor-controller:latest  # pin to a digest in production, not ':latest'
+          # Explicit, because Kubernetes defaults to "Always" for a ':latest'
+          # tag -- which would ignore an image loaded with `kind load
+          # docker-image` and try (and fail) to pull from a registry.
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: health
+              containerPort: 8080
+          env:
+            - name: OSCAR_MANAGER_NAMESPACE
+              value: "oscar"
+            - name: OSCAR_DISCOVERY_LABEL_KEY
+              value: "serving.knative.dev/service"
+            # - name: OSCAR_NAMESPACE_LABEL_SELECTOR
+            #   value: "team=data"
+            - name: OSCAR_STALE_JOB_DAYS
+              value: "3"
+            - name: OSCAR_CRASHLOOP_THRESHOLD
+              value: "5"
+            - name: OSCAR_RESYNC_INTERVAL_SECONDS
+              # 600s (10 min) is reasonable for production -- it's a safety
+              # net, not the primary detection path (deletions/Job
+              # terminations are caught reactively, near-instantly). For
+              # active testing/demoing, temporarily lower this (e.g. "60")
+              # so newly created orphaned ConfigMaps/Deployments/PVCs (which
+              # have no reactive trigger of their own -- only deletions and
+              # Job state changes do) show up without waiting up to 10 min.
+              # This is a plain env var change: `kubectl apply -f
+              # deploy/deployment.yaml`, no image rebuild needed.
+              value: "600"
+            # Start in dry-run: findings are reported as Kubernetes Events,
+            # nothing is deleted. Switch to "enforce" only once you trust it,
+            # and even then only Job/Pod are deleted by default (see below).
+            - name: OSCAR_JANITOR_MODE
+              value: "dry-run"
+            # In enforce mode, only these kinds are actually deleted.
+            # Deployment/Service/PVC/ConfigMap findings are still reported
+            # as Events either way, but never auto-deleted unless you add
+            # them here deliberately.
+            - name: OSCAR_ENFORCE_ALLOWED_KINDS
+              value: "Job,Pod"
+            - name: OSCAR_PROTECT_LABEL_KEY
+              value: "oscar-janitor.io/protect"
+          startupProbe:
+            # kopf's startup (client auth, API discovery, peering handshake)
+            # can comfortably take 60-90s. While this probe hasn't succeeded
+            # yet, liveness/readiness are not evaluated at all, so kubelet
+            # won't kill the container mid-initialization the way it did
+            # with only a short initialDelaySeconds on the liveness probe.
+            # Budget: up to 5s x 30 = 150s before giving up.
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+          volumeMounts:
+            # readOnlyRootFilesystem needs a writable /tmp for Python/kopf.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: oscar-janitor-controller
+  namespace: oscar
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: oscar-janitor-controller

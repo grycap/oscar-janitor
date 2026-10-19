@@ -14,6 +14,10 @@
 #   ./generate-garbage.sh configmaps # only orphaned ConfigMaps
 #   ./generate-garbage.sh deploy    # only orphaned Deployment/Service (+ discovery label)
 #   ./generate-garbage.sh images    # only images
+#   ./generate-garbage.sh services  # only the healthy control service (must NOT be reported)
+#   ./generate-garbage.sh exposure  # only orphaned Ingress/HTTPRoute/Middleware (+ their controls)
+#   ./generate-garbage.sh knative   # OPT-IN, not part of "all": real Knative Services
+#                                   # (degraded service, revision rollover, traffic split)
 #   ./generate-garbage.sh clean     # deletes the generated resources (namespaces are kept)
 #   ./generate-garbage.sh clean-ns  # deletes resources AND removes the test namespaces
 # =============================================================
@@ -25,6 +29,9 @@ EXTRA_NAMESPACES=("oscar-svc-team-a" "oscar-svc-team-b")
 NAMESPACES=("$NS_BASE" "${EXTRA_NAMESPACES[@]}")
 
 LABEL="oscar-cleanup-test=true"
+# StorageClass for the control PVC that must end up Bound (override with
+# PVC_STORAGE_CLASS=<name> if your cluster has no "nfs" class).
+PVC_STORAGE_CLASS="${PVC_STORAGE_CLASS:-nfs}"
 TARGET="${1:-all}"
 
 GREEN='\033[0;32m'; YELLOW='\033[1;33m'; NC='\033[0m'
@@ -35,17 +42,26 @@ sep()  { echo ""; echo "━━━ $1 ━━━"; }
 ensure_namespace() {
   local ns="$1"
   if kubectl get ns "$ns" >/dev/null 2>&1; then
-    info "Namespace '$ns' ya existe"
+    info "Namespace '$ns' already exists"
   else
-    kubectl create ns "$ns" >/dev/null 2>&1 && ok "Namespace '$ns' creado"
+    kubectl create ns "$ns" >/dev/null 2>&1 && ok "Namespace '$ns' created"
   fi
 }
 
-# ── LIMPIEZA de lo generado ───────────────────────────────────
+# ── CLEANUP of what has been generated ───────────────────────────────────
 if [ "$TARGET" == "clean" ] || [ "$TARGET" == "clean-ns" ]; then
-  echo "Borrando recursos de prueba en: ${NAMESPACES[*]}..."
+  echo "Deleting test resources in: ${NAMESPACES[*]}..."
   for ns in "${NAMESPACES[@]}"; do
     kubectl get ns "$ns" >/dev/null 2>&1 || continue
+    # Knative Services first: Knative would recreate the Deployments/Services
+    # it owns while the ksvc still exists. Optional CRDs are only touched if
+    # they are installed (kubectl aborts a whole "delete a,b,c" on an unknown kind).
+    for res in services.serving.knative.dev httproutes.gateway.networking.k8s.io \
+               middlewares.traefik.io middlewares.traefik.containo.us \
+               ingressroutes.traefik.io ingressroutes.traefik.containo.us; do
+      kubectl get crd "$res" >/dev/null 2>&1 && kubectl delete "$res" -n "$ns" -l $LABEL 2>/dev/null || true
+    done
+    kubectl delete ingress -n "$ns" -l $LABEL 2>/dev/null || true
     kubectl delete jobs,pods,pvc,configmap,deployment,service -n "$ns" -l $LABEL 2>/dev/null \
       && ok "Resources deleted in $ns" || true
   done
@@ -77,7 +93,7 @@ done
 
 # ── 1. JOBS ───────────────────────────────────────────────────
 if [ "$TARGET" == "all" ] || [ "$TARGET" == "jobs" ]; then
-sep "1. Jobs completados y fallidos"
+sep "1. Completed and failed jobs"
 for ns in "${NAMESPACES[@]}"; do
 info "Namespace: $ns"
 # Job that completes correctly
@@ -157,7 +173,7 @@ fi
 
 # ── 2. PVCs ───────────────────────────────────────────────────
 if [ "$TARGET" == "all" ] || [ "$TARGET" == "pvcs" ]; then
-sep "2. PVCs sin pod asociado"
+sep "2. PVCs without an associated POD"
 for ns in "${NAMESPACES[@]}"; do
 info "Namespace: $ns"
 # PVC in Pending state (StorageClass doesn't exist — never bound)
@@ -261,9 +277,9 @@ metadata:
   labels:
     oscar-cleanup-test: "true"
 data:
-  funcion: "oscar-funcion-eliminada-$i"
-  fecha: "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  estado: "huerfano"
+  funcion: "oscar-deleted-function-$i"
+  date: "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  status: "orphaned"
 EOF
 ok "Orphaned ConfigMap #$i created ($ns)"
 done
@@ -334,9 +350,387 @@ for ns in "${NAMESPACES[@]}"; do
 done
 fi
 
-# ── 5. CONTAINER IMAGES ───────────────────────────────
+# ── 5. HEALTHY CONTROL SERVICE (negative control) ─────────────
+# A healthy OSCAR-like service using Knative naming: base name
+# "garbage-ok-svc", Deployment/Services with revision suffixes, all labeled
+# serving.knative.dev/service, ConfigMap named after the base name, and a PVC
+# mounted by the running Deployment. NOTHING here may appear in any
+# oscar-janitor report, at any age. If something does, the association or
+# mounted-PVC logic has a false positive.
+make_ok_service() {
+  local ns="$1"
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: garbage-ok-svc
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+data:
+  note: "control: healthy service, must NOT be reported"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: garbage-pvc-mounted
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: $PVC_STORAGE_CLASS
+  resources:
+    requests:
+      storage: 100Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: garbage-ok-svc-00001-deployment
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+    serving.knative.dev/service: garbage-ok-svc
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: garbage-ok-svc
+  template:
+    metadata:
+      labels:
+        app: garbage-ok-svc
+        oscar-cleanup-test: "true"
+    spec:
+      containers:
+        - name: worker
+          image: busybox:latest
+          command: ["sh", "-c", "sleep 86400"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: garbage-pvc-mounted
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: garbage-ok-svc
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+    serving.knative.dev/service: garbage-ok-svc
+spec:
+  selector:
+    app: garbage-ok-svc
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: garbage-ok-svc-00001
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+    serving.knative.dev/service: garbage-ok-svc
+spec:
+  selector:
+    app: garbage-ok-svc
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: garbage-ok-svc-00001-private
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+    serving.knative.dev/service: garbage-ok-svc
+spec:
+  selector:
+    app: garbage-ok-svc
+  ports:
+    - port: 80
+      targetPort: 8080
+EOF
+}
+
+if [ "$TARGET" == "all" ] || [ "$TARGET" == "services" ]; then
+sep "5. Healthy control service (must NOT be reported)"
+for ns in "${NAMESPACES[@]}"; do
+info "Namespace: $ns"
+make_ok_service "$ns"
+ok "Healthy service 'garbage-ok-svc' created ($ns): ConfigMap, Deployment ...-00001-deployment, 3 Services, mounted PVC"
+done
+info "Expected in oscar-janitor reports: NOTHING about garbage-ok-svc* or garbage-pvc-mounted"
+for ns in "${NAMESPACES[@]}"; do
+  echo "  -- $ns --"
+  kubectl get deploy,svc,configmap,pvc -n "$ns" -l $LABEL | grep -i "ok-svc\|pvc-mounted" || true
+done
+fi
+
+# ── 6. EXPOSURE RESOURCES (Ingress / HTTPRoute / Traefik Middleware) ──
+if [ "$TARGET" == "all" ] || [ "$TARGET" == "exposure" ]; then
+sep "6. Orphaned exposure resources"
+HR_CRD=false
+kubectl get crd httproutes.gateway.networking.k8s.io >/dev/null 2>&1 && HR_CRD=true
+MW_API=""
+for g in traefik.io traefik.containo.us; do
+  if kubectl get crd "middlewares.$g" >/dev/null 2>&1; then MW_API="$g"; break; fi
+done
+info "Gateway API HTTPRoute CRD: $($HR_CRD && echo present || echo 'absent (HTTPRoute cases skipped)')"
+info "Traefik Middleware CRD:    ${MW_API:-absent (Middleware cases skipped)}"
+for ns in "${NAMESPACES[@]}"; do
+info "Namespace: $ns"
+# The 'ok' cases need a live backend: make sure the control service exists.
+make_ok_service "$ns" >/dev/null
+# Ingress whose only backend Service does not exist            -> REPORTED
+# Ingress whose backend exists (+ uses a Middleware, see below) -> NOT reported
+# Ingress with one live and one missing backend                 -> NOT reported
+kubectl apply -f - <<EOF
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: garbage-ing-orphan
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+spec:
+  rules:
+    - host: garbage-orphan.$ns.example.test
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: garbage-gone-svc
+                port:
+                  number: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: garbage-ing-ok
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+  annotations:
+    traefik.ingress.kubernetes.io/router.middlewares: $ns-garbage-mw-used@kubernetescrd
+spec:
+  rules:
+    - host: garbage-ok.$ns.example.test
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: garbage-ok-svc
+                port:
+                  number: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: garbage-ing-mixed
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+spec:
+  rules:
+    - host: garbage-mixed.$ns.example.test
+      http:
+        paths:
+          - path: /live
+            pathType: Prefix
+            backend:
+              service:
+                name: garbage-ok-svc
+                port:
+                  number: 80
+          - path: /gone
+            pathType: Prefix
+            backend:
+              service:
+                name: garbage-gone-svc-2
+                port:
+                  number: 80
+EOF
+ok "Ingresses created ($ns): garbage-ing-orphan (REPORTED), garbage-ing-ok, garbage-ing-mixed (not reported)"
+if $HR_CRD; then
+kubectl apply -f - <<EOF
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: garbage-hr-orphan
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+spec:
+  hostnames: ["garbage-hr-orphan.$ns.example.test"]
+  rules:
+    - backendRefs:
+        - name: garbage-gone-svc
+          port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: garbage-hr-ok
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+spec:
+  hostnames: ["garbage-hr-ok.$ns.example.test"]
+  rules:
+    - backendRefs:
+        - name: garbage-ok-svc
+          port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: garbage-hr-external
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+spec:
+  hostnames: ["garbage-hr-external.$ns.example.test"]
+  rules:
+    - backendRefs:
+        - name: garbage-gone-svc
+          port: 80
+        - name: backend-in-another-namespace
+          namespace: default
+          port: 80
+EOF
+ok "HTTPRoutes created ($ns): garbage-hr-orphan (REPORTED), garbage-hr-ok, garbage-hr-external (not reported)"
+fi
+if [ -n "$MW_API" ]; then
+kubectl apply -f - <<EOF
+apiVersion: $MW_API/v1alpha1
+kind: Middleware
+metadata:
+  name: garbage-mw-orphan
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+spec:
+  stripPrefix:
+    prefixes: ["/garbage"]
+---
+apiVersion: $MW_API/v1alpha1
+kind: Middleware
+metadata:
+  name: garbage-mw-used
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+spec:
+  stripPrefix:
+    prefixes: ["/garbage-used"]
+EOF
+ok "Middlewares created ($ns): garbage-mw-orphan (REPORTED), garbage-mw-used (referenced by garbage-ing-ok, not reported)"
+fi
+done
+fi
+
+# ── 7. KNATIVE SERVICES (opt-in: ./generate-garbage.sh knative) ──
+# Creates REAL Knative Services (busybox httpd), so it is not part of "all".
+#   garbage-ksvc-degraded : live ksvc WITHOUT ConfigMap
+#                           -> "Active Knative service with missing OSCAR ConfigMap"
+#   garbage-ksvc-rollover : 2 revisions, 100% traffic on the latest one
+#                           -> revision ...-00001 REPORTED as obsolete
+#   garbage-ksvc-split    : 2 revisions, 50% traffic still on ...-00001
+#                           -> NOT reported (still a traffic target)
+apply_ksvc() {
+  local ns="$1" name="$2" rev="$3" traffic="${4:-}"
+  kubectl apply -f - <<EOF
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: $name
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/min-scale: "0"
+        garbage-revision: "$rev"
+    spec:
+      containers:
+        - image: busybox:latest
+          command: ["httpd", "-f", "-p", "8080"]
+          ports:
+            - containerPort: 8080
+$traffic
+EOF
+}
+
+if [ "$TARGET" == "knative" ]; then
+sep "7. Knative Services (opt-in)"
+if ! kubectl get crd services.serving.knative.dev >/dev/null 2>&1; then
+  echo "Knative Serving CRDs not found — skipping."
+else
+  for ns in "${NAMESPACES[@]}"; do
+    info "Namespace: $ns (revision 1)"
+    # ConfigMaps for rollover/split so ONLY the revision logic is exercised there.
+    kubectl apply -f - <<EOF
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: garbage-ksvc-rollover
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+data:
+  note: "control"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: garbage-ksvc-split
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+data:
+  note: "control"
+EOF
+    apply_ksvc "$ns" garbage-ksvc-degraded 1
+    apply_ksvc "$ns" garbage-ksvc-rollover 1
+    apply_ksvc "$ns" garbage-ksvc-split 1
+  done
+  info "Waiting for revision 1 to be Ready (up to 180s each)..."
+  for ns in "${NAMESPACES[@]}"; do
+    kubectl wait --for=condition=Ready ksvc/garbage-ksvc-rollover ksvc/garbage-ksvc-split \
+      -n "$ns" --timeout=180s || info "($ns) not Ready in time; revisions may be missing in the report"
+  done
+  for ns in "${NAMESPACES[@]}"; do
+    info "Namespace: $ns (revision 2)"
+    apply_ksvc "$ns" garbage-ksvc-rollover 2
+    apply_ksvc "$ns" garbage-ksvc-split 2 "$(printf '  traffic:\n    - revisionName: garbage-ksvc-split-00001\n      percent: 50\n    - latestRevision: true\n      percent: 50')"
+    ok "Knative Services created ($ns)"
+  done
+  for ns in "${NAMESPACES[@]}"; do
+    echo "  -- $ns --"
+    kubectl get ksvc,revision -n "$ns" -l $LABEL
+  done
+fi
+fi
+
+# ── 8. CONTAINER IMAGES ───────────────────────────────
 if [ "$TARGET" == "all" ] || [ "$TARGET" == "images" ]; then
-sep "5. Container images downloaded without active containers"
+sep "8. Container images downloaded without active containers"
 NODE="oscar-control-plane"
 if docker ps --format '{{.Names}}' | grep -q "^${NODE}$"; then
   info "Downloading test images on the node (this may take a while)..."
@@ -364,4 +758,12 @@ echo "│    ./oscar-janitor.sh --all-user-namespaces            │"
 echo "│    ./generate-garbage.sh clean    # clean resources    │"
 echo "│    ./generate-garbage.sh clean-ns # clean + namespaces│"
 echo "└────────────────────────────────────────────────────────┘"
+echo ""
+echo "Notes:"
+echo "  · Everything just generated is RECENT. With the default threshold (-j 3) the"
+echo "    age-based findings (Jobs, Pods, unmounted PVCs) must NOT show up yet:"
+echo "    that is a negative control. Run oscar-janitor.sh -j 0 to see them now."
+echo "  · garbage-ok-svc*, garbage-pvc-mounted, garbage-ing-ok, garbage-ing-mixed,"
+echo "    garbage-hr-ok/-external and garbage-mw-used are controls: they must never"
+echo "    appear in a report."
 echo ""

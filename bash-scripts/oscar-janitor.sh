@@ -49,6 +49,7 @@ DO_CONFIGMAPS=true
 DO_DEPLOY_SVC=true
 DO_KNATIVE=true
 DO_PVCS=true
+DO_EXPOSURE=true
 
 # --- multi-namespace discovery -----------------------------------------
 ALL_USER_NS=false
@@ -60,6 +61,11 @@ ALL_USER_NS=false
 # namespace. Override with --namespace-label-selector if your cluster uses
 # a different convention (e.g. one namespace per user with its own label).
 NS_DISCOVERY_LABEL="serving.knative.dev/service"
+# PVCs that belong to the OSCAR platform itself (space-separated names). They
+# are mounted by the services, but would look "unmounted" in a namespace with
+# no services, so the unmounted-PVC check never reports them. Override with
+# the PVC_SYSTEM_NAMES environment variable.
+PVC_SYSTEM_NAMES="${PVC_SYSTEM_NAMES:-oscar-pvc}"
 NS_LABEL_SELECTOR=""
 NS_PATTERN=""
 declare -a NAMESPACES=()
@@ -75,12 +81,13 @@ Options:
   -m, --manager-namespace NS    OSCAR Manager namespace (default: oscar)
   -c, --context CTX             Kubeconfig context
   -d, --output-dir DIR          Output directory
-  -j, --stale-job-days N        Number of days to consider an invocation job "old" (default: 3)
+  -j, --stale-job-days N        Number of days to consider an invocation job "old" (default: 3).
+                                 Also applied to terminated Pods (see check 2).
   -r, --crashloop-threshold N   Minimum restartCount to flag a pod as CrashLoopBackOff (default: 5)
   -a, --api-url URL             Manager URL to cross-reference with /system/services
   -u, --api-user USER           OSCAR Manager basic-auth username
   -p, --api-pass PASS           OSCAR Manager basic-auth password
-      --checks LIST            Comma-separated list of checks to execute (jobs,pods,configmaps,deploy_svc,knative,pvcs)
+      --checks LIST            Comma-separated list of checks to execute (jobs,pods,configmaps,deploy_svc,knative,pvcs,exposure)
                                 If specified, replace what --config says.
       --all-user-namespaces     Auto-discover ALL OSCAR service namespaces in the
                                  cluster and audit every one of them, instead of
@@ -118,7 +125,8 @@ Configuration file (--config), JSON format, all fields optional:
       "configmaps": true,
       "deploy_svc": true,
       "knative": true,
-      "pvcs": true
+      "pvcs": true,
+      "exposure": true
     }
   }
 Priority: CLI flags > configuration file > default values.
@@ -167,6 +175,7 @@ load_config() {
   v=$(jq -r 'if .checks.deploy_svc == false then "false" else empty end' "$f");  [[ -n "$v" ]] && DO_DEPLOY_SVC=false
   v=$(jq -r 'if .checks.knative == false then "false" else empty end' "$f");     [[ -n "$v" ]] && DO_KNATIVE=false
   v=$(jq -r 'if .checks.pvcs == false then "false" else empty end' "$f");        [[ -n "$v" ]] && DO_PVCS=false
+  v=$(jq -r 'if .checks.exposure == false then "false" else empty end' "$f");    [[ -n "$v" ]] && DO_EXPOSURE=false
 }
 [[ -n "$CONFIG_FILE" ]] && load_config "$CONFIG_FILE"
 # ---------------------------------------------------------------------------
@@ -196,7 +205,7 @@ done
 [[ -z "$OUTPUT_DIR" ]] && OUTPUT_DIR="./oscar-janitor-report-$(date +%Y%m%d-%H%M%S)"
 # --checks completely override what the config (whitelist) says.
 if [[ -n "$CHECKS_OVERRIDE" ]]; then
-  DO_JOBS=false; DO_PODS=false; DO_CONFIGMAPS=false; DO_DEPLOY_SVC=false; DO_KNATIVE=false; DO_PVCS=false
+  DO_JOBS=false; DO_PODS=false; DO_CONFIGMAPS=false; DO_DEPLOY_SVC=false; DO_KNATIVE=false; DO_PVCS=false; DO_EXPOSURE=false
   IFS=',' read -ra _sel <<< "$CHECKS_OVERRIDE"
   for c in "${_sel[@]}"; do
     case "$c" in
@@ -206,6 +215,7 @@ if [[ -n "$CHECKS_OVERRIDE" ]]; then
       deploy_svc) DO_DEPLOY_SVC=true ;;
       knative) DO_KNATIVE=true ;;
       pvcs) DO_PVCS=true ;;
+      exposure) DO_EXPOSURE=true ;;
       *) echo "NOTICE: Unknown check in --checks: '$c' (ignored)" ;;
     esac
   done
@@ -284,7 +294,7 @@ else
   echo "==> Service namespace: $SVC_NS"
 fi
 [[ -n "$CONFIG_FILE" ]] && echo "==> Config loaded from: $CONFIG_FILE"
-echo "==> Active checks: jobs=$DO_JOBS pods=$DO_PODS configmaps=$DO_CONFIGMAPS deploy_svc=$DO_DEPLOY_SVC knative=$DO_KNATIVE pvcs=$DO_PVCS"
+echo "==> Active checks: jobs=$DO_JOBS pods=$DO_PODS configmaps=$DO_CONFIGMAPS deploy_svc=$DO_DEPLOY_SVC knative=$DO_KNATIVE pvcs=$DO_PVCS exposure=$DO_EXPOSURE"
 echo "==> Output: $OUTPUT_DIR"
 # ---------------------------------------------------------------------------
 # 0. (Optional) List of current services via OSCAR API (global, not tied to
@@ -388,30 +398,49 @@ audit_namespace() {
   # 2. Residual Pods of those Jobs (Completed/Failed/Evicted), plus pods stuck
   #    in CrashLoopBackOff (phase stays "Running" so it needs its own check
   #    against containerStatuses[].state.waiting.reason instead of .status.phase)
+  #
+  #    A terminated Pod is only reported once it is older than the same
+  #    threshold used for Jobs (stale-job-days). Otherwise every Pod would be
+  #    flagged the moment its Job finishes, and deleting it would throw away
+  #    the logs of a recent invocation. Its age is taken from the latest
+  #    container finishedAt; if there is none (e.g. Evicted Pods), from
+  #    status.startTime, then metadata.creationTimestamp. If no timestamp can
+  #    be read at all, the Pod is NOT reported (when in doubt, don't flag).
   # -------------------------------------------------------------------
   if $DO_PODS; then
     echo "  -> Checking residual/unhealthy Pods in $SVC_NS..."
-    while IFS=$'\t' read -r name phase reason restarts waiting_reason; do
+    while IFS=$'\t' read -r name phase reason restarts waiting_reason pod_age; do
       [[ -z "$name" ]] && continue
       [[ "$reason" == "-" ]] && reason=""
       [[ "$waiting_reason" == "-" ]] && waiting_reason=""
       restarts="${restarts:-0}"
       if [[ "$phase" == "Failed" || "$reason" == "Evicted" || "$phase" == "Succeeded" ]]; then
+        # Too recent (or age unknown): keep it, its logs may still be needed.
+        [[ -z "$pod_age" || "$pod_age" == "-" ]] && continue
+        [[ "$pod_age" -le "$STALE_SECONDS" ]] && continue
         add_finding "Residual invocation Pod ($phase${reason:+/$reason})" "$SVC_NS" "pod/$name" \
-          "Terminated Pod from an OSCAR execution that still exists" \
+          "Terminated $(( pod_age / 86400 )) days ago -- Terminated Pod from an OSCAR execution that still exists" \
           "kubectl delete pod $name -n $SVC_NS"
       elif [[ "$waiting_reason" == "CrashLoopBackOff" && "$restarts" -ge "$CRASHLOOP_RESTART_THRESHOLD" ]]; then
         add_finding "Pod stuck in CrashLoopBackOff" "$SVC_NS" "pod/$name" \
           "restartCount=$restarts -- the service/invocation behind this pod is failing repeatedly, check logs before deciding whether to fix or remove it" \
           "kubectl logs $name -n $SVC_NS --previous; kubectl describe pod $name -n $SVC_NS"
       fi
-    done < <($KCTL get pod -n "$SVC_NS" -o json 2>/dev/null | jq -r '
-        .items[] | [
+    done < <($KCTL get pod -n "$SVC_NS" -o json 2>/dev/null | jq -r --argjson now "$NOW_EPOCH" '
+        .items[]
+        # When did the Pod finish? Latest container finishedAt, else startTime,
+        # else creationTimestamp (ISO-8601 UTC strings sort chronologically).
+        | ( [ ((.status.containerStatuses // []) + (.status.initContainerStatuses // []))[]
+              | .state.terminated.finishedAt? // empty ] | max ) as $fin
+        | ( $fin // .status.startTime // .metadata.creationTimestamp ) as $ts
+        | ( if $ts == null then null else ($ts | try fromdateiso8601 catch null) end ) as $ts_epoch
+        | [
           .metadata.name,
           .status.phase,
           (.status.reason // "-"),
           ([.status.containerStatuses[]?.restartCount // 0] | add // 0 | tostring),
-          ([.status.containerStatuses[]?.state.waiting.reason // empty] | first // "-")
+          ([.status.containerStatuses[]?.state.waiting.reason // empty] | first // "-"),
+          (if $ts_epoch == null then "-" else ($now - $ts_epoch | tostring) end)
         ] | @tsv')
   else
     echo "  -> [omitted] Residual/unhealthy Pods (disabled by config/--checks)"
@@ -420,7 +449,7 @@ audit_namespace() {
   # -------------------------------------------------------------------
   # 3 and 4. Orphaned ConfigMaps/Deployments/Services
   # -------------------------------------------------------------------
-  local REF_JSON USED_CM CM_NAMES DEPLOY_NAMES SVC_NAMES
+  local REF_JSON USED_CM CM_NAMES DEPLOY_NAMES SVC_NAMES DEPLOY_MAP SVC_MAP DEPLOY_SVC_NAMES KSVC_NAMES KSVC_AVAILABLE
   if $DO_CONFIGMAPS || $DO_DEPLOY_SVC; then
     echo "  -> Cross-referencing ConfigMaps / Deployments / Services in $SVC_NS..."
     REF_JSON=$($KCTL get deploy,job,cronjob -n "$SVC_NS" -o json 2>/dev/null)
@@ -430,11 +459,37 @@ audit_namespace() {
     CM_NAMES=$($KCTL get configmap -n "$SVC_NS" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null)
     DEPLOY_NAMES=$($KCTL get deploy -n "$SVC_NS" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null)
     SVC_NAMES=$($KCTL get svc -n "$SVC_NS" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null)
+    # Knative appends revision suffixes to the resources it creates (service
+    # "foo" -> Deployment "foo-00001-deployment", Service "foo-00001-private"),
+    # so comparing resource names literally makes every healthy service look
+    # orphaned. Resources are matched by their OSCAR service *base name*, read
+    # from the $NS_DISCOVERY_LABEL label (serving.knative.dev/service), falling
+    # back to the resource's own name when the label is absent.
+    # Output: one "<resource name><TAB><base service name>" line per resource.
+    DEPLOY_MAP=$($KCTL get deploy -n "$SVC_NS" -o json 2>/dev/null | jq -r --arg k "$NS_DISCOVERY_LABEL" \
+        '.items[] | [.metadata.name, (.metadata.labels[$k] // .metadata.name)] | @tsv')
+    SVC_MAP=$($KCTL get svc -n "$SVC_NS" -o json 2>/dev/null | jq -r --arg k "$NS_DISCOVERY_LABEL" \
+        '.items[] | [.metadata.name, (.metadata.labels[$k] // .metadata.name)] | @tsv')
+    DEPLOY_SVC_NAMES=$(cut -f2 <<< "$DEPLOY_MAP" | sort -u)
+    # Knative Services (ksvc) that exist in this namespace. A Deployment owned
+    # by a live ksvc is an ACTIVE OSCAR service (Knative recreates it and
+    # garbage-collects it on its own), never a leftover Deployment. If the
+    # Knative CRD is not installed, KSVC_AVAILABLE stays false and the
+    # ConfigMap-based heuristic below is used unchanged.
+    KSVC_AVAILABLE=false
+    KSVC_NAMES=""
+    if KSVC_NAMES=$($KCTL get ksvc -n "$SVC_NS" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null); then
+      KSVC_AVAILABLE=true
+    fi
   fi
   if $DO_CONFIGMAPS; then
     while IFS= read -r cm; do
       [[ -z "$cm" ]] && continue
-      referenced=$(grep -qxF "$cm" <<< "$USED_CM" && echo yes || echo no)
+      # Auto-injected by Kubernetes in every namespace; never an OSCAR service.
+      [[ "$cm" == "kube-root-ca.crt" ]] && continue
+      # Referenced if a Deployment/Job mounts it, or if a Deployment belongs to
+      # the OSCAR service with this name (base name via the Knative label).
+      referenced=$( { grep -qxF "$cm" <<< "$USED_CM" || grep -qxF "$cm" <<< "$DEPLOY_SVC_NAMES" || grep -qxF "$cm" <<< "$KSVC_NAMES"; } && echo yes || echo no)
       if $HAS_API_LIST; then
         if ! service_exists_in_api "$cm"; then
           add_finding "ConfigMap with no associated OSCAR service (confirmed via API)" "$SVC_NS" "$cm" \
@@ -451,22 +506,40 @@ audit_namespace() {
     echo "  -> [omitted] Orphaned ConfigMaps (disabled by config/--checks)"
   fi
   if $DO_DEPLOY_SVC; then
-    while IFS= read -r dep; do
+    while IFS=$'\t' read -r dep base; do
       [[ -z "$dep" ]] && continue
-      has_cm=$(grep -qxF "$dep" <<< "$CM_NAMES" && echo yes || echo no)
-      if $HAS_API_LIST && ! service_exists_in_api "$dep"; then
-       add_finding "Deployment with no associated OSCAR service (confirmed via API)" "$SVC_NS" "deploy/$dep" \
-          "Does not appear in GET /system/services" \
-          "kubectl delete deployment $dep -n $SVC_NS"
+      has_cm=$(grep -qxF "$base" <<< "$CM_NAMES" && echo yes || echo no)
+      is_ksvc=no
+      if $KSVC_AVAILABLE && grep -qxF "$base" <<< "$KSVC_NAMES"; then is_ksvc=yes; fi
+      if $HAS_API_LIST && ! service_exists_in_api "$base"; then
+        if [[ "$is_ksvc" == "yes" ]]; then
+          # Deleting the Deployment would be pointless (Knative recreates it):
+          # the leftover is the Knative Service itself.
+          add_finding "Deployment with no associated OSCAR service (confirmed via API)" "$SVC_NS" "deploy/$dep" \
+            "Knative Service '$base' exists but does not appear in GET /system/services" \
+            "kubectl delete ksvc $base -n $SVC_NS   # Knative removes the Deployment by itself"
+        else
+          add_finding "Deployment with no associated OSCAR service (confirmed via API)" "$SVC_NS" "deploy/$dep" \
+            "Service '$base' does not appear in GET /system/services" \
+            "kubectl delete deployment $dep -n $SVC_NS"
+        fi
+      elif [[ "$is_ksvc" == "yes" ]]; then
+        # Live Knative service: not a leftover. If its ConfigMap is missing the
+        # service is degraded (it will fail to mount /oscar/config on scale-up).
+        if [[ "$has_cm" == "no" ]]; then
+          add_finding "Active Knative service with missing OSCAR ConfigMap" "$SVC_NS" "deploy/$dep" \
+            "Knative Service '$base' exists but ConfigMap '$base' does not -- the service is likely to fail when it scales up. Do NOT delete the Deployment" \
+            "kubectl get ksvc $base -n $SVC_NS; kubectl get configmap $base -n $SVC_NS   # restore the ConfigMap or redeploy the service"
+        fi
       elif ! $HAS_API_LIST && [[ "$has_cm" == "no" ]]; then
        add_finding "Deployment with no associated service ConfigMap" "$SVC_NS" "deploy/$dep" \
-          "ConfigMap '$dep' does not exist -- possible leftover from a partially deleted service" \
+          "ConfigMap '$base' does not exist -- possible leftover from a partially deleted service" \
           "kubectl get deployment $dep -n $SVC_NS -o yaml   # review before deleting"
       fi
-    done <<< "$DEPLOY_NAMES"
-    while IFS= read -r svc; do
+    done <<< "$DEPLOY_MAP"
+    while IFS=$'\t' read -r svc base; do
       [[ -z "$svc" || "$svc" == "oscar" ]] && continue
-      has_dep=$(grep -qxF "$svc" <<< "$DEPLOY_NAMES" && echo yes || echo no)
+      has_dep=$( { grep -qxF "$base" <<< "$DEPLOY_SVC_NAMES" || grep -qxF "$base" <<< "$KSVC_NAMES"; } && echo yes || echo no)
       if [[ "$has_dep" == "no" ]]; then
         ep_count=$($KCTL get endpoints "$svc" -n "$SVC_NS" -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null | wc -w)
         if [[ "$ep_count" -eq 0 ]]; then
@@ -475,7 +548,7 @@ audit_namespace() {
             "kubectl delete service $svc -n $SVC_NS"
         fi
       fi
-    done <<< "$SVC_NAMES"
+    done <<< "$SVC_MAP"
   else
     echo "  -> [omitted] Orphaned Deployments/Services (disabled by config/--checks)"
   fi
@@ -490,10 +563,21 @@ audit_namespace() {
       LATEST_READY_JSON=$($KCTL get configurations.serving.knative.dev -n "$SVC_NS" -o json 2>/dev/null | \
         jq -c '[.items[] | {name: .metadata.name, latest: (.status.latestReadyRevisionName // "")}]' 2>/dev/null)
       [[ -z "$LATEST_READY_JSON" ]] && LATEST_READY_JSON="[]"
+      # A Revision that is a traffic target of a Knative Service (rollback,
+      # traffic split) is in use even if it is not the latest ready one. If the
+      # traffic targets cannot be read, no Revision is reported (when in doubt,
+      # don't flag).
+      local TRAFFIC_REVS="" TRAFFIC_OK=false KSVC_JSON=""
+      if KSVC_JSON=$($KCTL get ksvc -n "$SVC_NS" -o json 2>/dev/null) && [[ -n "$KSVC_JSON" ]]; then
+        TRAFFIC_REVS=$(jq -r '[.items[].status.traffic[]?.revisionName // empty] | unique | .[]' <<< "$KSVC_JSON" 2>/dev/null)
+        TRAFFIC_OK=true
+      fi
+      $TRAFFIC_OK || echo "     NOTICE: could not read Knative traffic targets; Revisions will not be reported"
       while IFS=$'\t' read -r rev config; do
         [[ -z "$rev" ]] && continue
         latestReady=$(echo "$LATEST_READY_JSON" | jq -r --arg c "$config" '.[] | select(.name==$c) | .latest' 2>/dev/null)
-        if [[ -n "$latestReady" && "$rev" != "$latestReady" ]]; then
+        if $TRAFFIC_OK && [[ -n "$latestReady" && "$rev" != "$latestReady" ]]; then
+          grep -qxF "$rev" <<< "$TRAFFIC_REVS" && continue   # still a traffic target
           add_finding "Obsolete Knative Revision" "$SVC_NS" "revision/$rev" \
             "Not the latestReadyRevisionName for Configuration '$config' (currently: $latestReady)" \
             "kubectl delete revision $rev -n $SVC_NS"
@@ -508,19 +592,168 @@ audit_namespace() {
   fi
 
   # -------------------------------------------------------------------
-  # 6. PVCs without binding or not mounted in the service namespace
+  # 6. PVCs without binding, or Bound but not mounted by any workload
   # -------------------------------------------------------------------
   if $DO_PVCS; then
     echo "  -> Checking PVCs in $SVC_NS..."
-    while IFS=$'\t' read -r pvc phase; do
+    # PVCs referenced (persistentVolumeClaim.claimName) by any Pod, Deployment,
+    # Job, CronJob or StatefulSet of the namespace. If this listing fails, the
+    # "Bound but not mounted" criterion is skipped entirely: with an empty list
+    # every Bound PVC would look unmounted (when in doubt, don't flag).
+    local WL_JSON="" USED_PVC_JSON="" PVC_MOUNT_OK=false
+    if WL_JSON=$($KCTL get pod,deploy,job,cronjob,statefulset -n "$SVC_NS" -o json 2>/dev/null) && [[ -n "$WL_JSON" ]]; then
+      USED_PVC_JSON=$(jq -c '[.. | objects | select(has("persistentVolumeClaim")) | .persistentVolumeClaim.claimName // empty] | unique' <<< "$WL_JSON" 2>/dev/null)
+      [[ -n "$USED_PVC_JSON" ]] && PVC_MOUNT_OK=true
+    fi
+    $PVC_MOUNT_OK || echo "     NOTICE: could not list the workloads of $SVC_NS; Bound PVCs will not be checked for being unmounted"
+    [[ -z "$USED_PVC_JSON" ]] && USED_PVC_JSON="[]"
+
+    while IFS=$'\t' read -r pvc phase pvc_age mounted; do
       [[ -z "$pvc" ]] && continue
       if [[ "$phase" != "Bound" ]]; then
         add_finding "Unbound PVC" "$SVC_NS" "pvc/$pvc" "Status: $phase" \
           "kubectl get pvc $pvc -n $SVC_NS -o yaml   # review before deleting"
+      elif $PVC_MOUNT_OK && [[ "$mounted" == "no" ]]; then
+        # Bound but nothing mounts it (e.g. left behind when the Job that used
+        # it finished). Skip the OSCAR system PVC(s) and anything too recent:
+        # a PVC is often created moments before the Pod that mounts it.
+        [[ " $PVC_SYSTEM_NAMES " == *" $pvc "* ]] && continue
+        [[ -z "$pvc_age" || "$pvc_age" == "-" ]] && continue
+        [[ "$pvc_age" -le "$STALE_SECONDS" ]] && continue
+        add_finding "Unmounted PVC" "$SVC_NS" "pvc/$pvc" \
+          "Bound, but not mounted by any Pod, Deployment, Job, CronJob or StatefulSet for $(( pvc_age / 86400 )) days -- deleting it may also delete its data (check the PV reclaim policy)" \
+          "kubectl get pvc $pvc -n $SVC_NS -o yaml   # review before deleting"
       fi
-    done < <($KCTL get pvc -n "$SVC_NS" -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.phase}{"\n"}{end}' 2>/dev/null)
+    done < <($KCTL get pvc -n "$SVC_NS" -o json 2>/dev/null | jq -r --argjson now "$NOW_EPOCH" --argjson used "$USED_PVC_JSON" '
+        .items[]
+        | .metadata.name as $n
+        | (.metadata.creationTimestamp | try fromdateiso8601 catch null) as $c
+        | [
+            $n,
+            (.status.phase // "-"),
+            (if $c == null then "-" else ($now - $c | tostring) end),
+            (if ($used | index($n)) != null then "yes" else "no" end)
+          ] | @tsv' 2>/dev/null)
   else
     echo "  -> [omitted] PVCs (disabled by config/--checks)"
+  fi
+
+  # -------------------------------------------------------------------
+  # 7. Orphaned exposure resources: Ingress, Gateway API HTTPRoute and
+  #    Traefik Middleware left behind by a badly deleted OSCAR service.
+  #
+  #    Conservative rules (same as checks.py):
+  #      Ingress / HTTPRoute -> orphan if it has backends and NONE of the
+  #        Services it points to exists in the namespace. HTTPRoute backends
+  #        in another namespace cannot be verified, so those routes are kept.
+  #      Middleware -> orphan if no Ingress (annotation), Traefik IngressRoute
+  #        or HTTPRoute (ExtensionRef) of this namespace references it, and no
+  #        other Middleware chains it.
+  #    CRDs that are not installed mean "not applicable", not an error. If a
+  #    source of references cannot be read, the Middleware check is skipped.
+  # -------------------------------------------------------------------
+  if $DO_EXPOSURE; then
+    echo "  -> Checking Ingress/HTTPRoute/Middleware in $SVC_NS..."
+    local EMPTY='{"items":[]}' EXP_SVC_JSON="" ING_JSON="" HR_JSON="" IR_JSON="" MW_JSON=""
+    local HR_CRD=false IR_CRD=false MW_GROUP="" g="" refs_ok=true REF_JSON=""
+    local xname="" xbackends=""
+
+    EXP_SVC_JSON=$($KCTL get svc -n "$SVC_NS" -o json 2>/dev/null | jq -c '[.items[].metadata.name]' 2>/dev/null) || EXP_SVC_JSON=""
+    if [[ -z "$EXP_SVC_JSON" ]]; then
+      echo "     NOTICE: could not list the Services of $SVC_NS; skipping exposure check"
+    else
+      # --- Ingress --------------------------------------------------------
+      ING_JSON=$($KCTL get ingress -n "$SVC_NS" -o json 2>/dev/null) || ING_JSON=""
+      if [[ -n "$ING_JSON" ]]; then
+        while IFS=$'\t' read -r xname xbackends; do
+          [[ -z "$xname" ]] && continue
+          add_finding "Ingress with no existing backend Service" "$SVC_NS" "ingress/$xname" \
+            "Backend Service(s) $xbackends do not exist -- possible leftover from a partially deleted exposed service" \
+            "kubectl get ingress $xname -n $SVC_NS -o yaml   # review before deleting"
+        done < <(jq -r --argjson svcs "$EXP_SVC_JSON" '
+            .items[]
+            | ( [ .spec.defaultBackend.service.name?, (.spec.rules[]?.http.paths[]?.backend.service.name?) ]
+                | map(select(. != null)) | unique ) as $b
+            | select(($b | length) > 0
+                     and ([ $b[] | select(. as $x | $svcs | index($x)) ] | length) == 0)
+            | [.metadata.name, ($b | join(","))] | @tsv' <<< "$ING_JSON" 2>/dev/null)
+      fi
+
+      # --- Gateway API HTTPRoute -----------------------------------------
+      if $KCTL get crd httproutes.gateway.networking.k8s.io >/dev/null 2>&1; then
+        HR_CRD=true
+        HR_JSON=$($KCTL get httproutes.gateway.networking.k8s.io -n "$SVC_NS" -o json 2>/dev/null) || HR_JSON=""
+        if [[ -n "$HR_JSON" ]]; then
+          while IFS=$'\t' read -r xname xbackends; do
+            [[ -z "$xname" ]] && continue
+            add_finding "HTTPRoute with no existing backend Service" "$SVC_NS" "httproute/$xname" \
+              "backendRefs $xbackends do not exist -- possible leftover from a partially deleted exposed service" \
+              "kubectl get httproute $xname -n $SVC_NS -o yaml   # review before deleting"
+          done < <(jq -r --arg ns "$SVC_NS" --argjson svcs "$EXP_SVC_JSON" '
+              .items[]
+              | [ .spec.rules[]?.backendRefs[]?
+                  | select((.kind // "Service") == "Service" and (.group // "") == "") ] as $refs
+              | [ $refs[] | select((.namespace // $ns) == $ns) | .name ] as $local
+              | ([ $refs[] | select((.namespace // $ns) != $ns) ] | length) as $ext
+              | select(($local | length) > 0 and $ext == 0
+                       and ([ $local[] | select(. as $x | $svcs | index($x)) ] | length) == 0)
+              | [.metadata.name, ($local | unique | join(","))] | @tsv' <<< "$HR_JSON" 2>/dev/null)
+        fi
+      fi
+
+      # --- Traefik Middleware --------------------------------------------
+      for g in traefik.io traefik.containo.us; do
+        if $KCTL get crd "middlewares.$g" >/dev/null 2>&1; then MW_GROUP="$g"; break; fi
+      done
+      if [[ -n "$MW_GROUP" ]]; then
+        MW_JSON=$($KCTL get "middlewares.$MW_GROUP" -n "$SVC_NS" -o json 2>/dev/null) || MW_JSON=""
+        if $KCTL get crd "ingressroutes.$MW_GROUP" >/dev/null 2>&1; then
+          IR_CRD=true
+          IR_JSON=$($KCTL get "ingressroutes.$MW_GROUP" -n "$SVC_NS" -o json 2>/dev/null) || IR_JSON=""
+        fi
+        # Every source of references must be readable, otherwise a Middleware
+        # could look unreferenced only because a listing failed.
+        refs_ok=true
+        if [[ -z "$MW_JSON" || -z "$ING_JSON" ]]; then refs_ok=false; fi
+        if $HR_CRD && [[ -z "$HR_JSON" ]]; then refs_ok=false; fi
+        if $IR_CRD && [[ -z "$IR_JSON" ]]; then refs_ok=false; fi
+        if $refs_ok; then
+          REF_JSON=$(jq -nc --arg ns "$SVC_NS" \
+              --argjson ing "${ING_JSON:-$EMPTY}" --argjson ir "${IR_JSON:-$EMPTY}" \
+              --argjson hr "${HR_JSON:-$EMPTY}" --argjson mw "${MW_JSON:-$EMPTY}" '
+              {
+                # Ingress annotation tokens look like "<namespace>-<name>@kubernetescrd"
+                annotation: ( [ $ing.items[]?
+                                | (.metadata.annotations["traefik.ingress.kubernetes.io/router.middlewares"] // "")
+                                | split(",")[] | gsub("^\\s+|\\s+$"; "") | split("@")[0] | select(. != "") ] | unique ),
+                names: ( ( [ $ir.items[]?.spec.routes[]?.middlewares[]?
+                             | select((.namespace // $ns) == $ns) | .name ]
+                         + [ $hr.items[]?.spec.rules[]?.filters[]?
+                             | select(.type == "ExtensionRef" and .extensionRef.kind == "Middleware")
+                             | .extensionRef.name ]
+                         + [ $mw.items[]?.spec.chain.middlewares[]?.name ] ) | unique )
+              }' 2>/dev/null)
+          if [[ -n "$REF_JSON" ]]; then
+            while IFS= read -r xname; do
+              [[ -z "$xname" ]] && continue
+              add_finding "Traefik Middleware not referenced by any route" "$SVC_NS" "middleware/$xname" \
+                "No Ingress, IngressRoute, HTTPRoute or Middleware chain in this namespace references it (cross-namespace references are not checked)" \
+                "kubectl get middleware.$MW_GROUP $xname -n $SVC_NS -o yaml   # review before deleting"
+            done < <(jq -r --arg ns "$SVC_NS" --argjson refs "$REF_JSON" '
+                .items[] | .metadata.name as $n
+                | select(($refs.names | index($n)) == null
+                         and ($refs.annotation | index($ns + "-" + $n)) == null)
+                | $n' <<< "$MW_JSON" 2>/dev/null)
+          else
+            echo "     NOTICE: could not compute Middleware references; Middleware check skipped"
+          fi
+        else
+          echo "     NOTICE: could not read every source of Middleware references; Middleware check skipped"
+        fi
+      fi
+    fi
+  else
+    echo "  -> [omitted] Exposure resources (disabled by config/--checks)"
   fi
 }
 
@@ -547,7 +780,7 @@ NS_LIST_STR=$(IFS=', '; echo "${NAMESPACES[*]}")
   fi
   [[ -n "$CONFIG_FILE" ]] && echo "Config: $CONFIG_FILE"
   echo "OSCAR API cross-check: $($HAS_API_LIST && echo 'yes' || echo 'no (use -a/-u/-p to enable it)')"
-  echo "Active checks: jobs=$DO_JOBS pods=$DO_PODS configmaps=$DO_CONFIGMAPS deploy_svc=$DO_DEPLOY_SVC knative=$DO_KNATIVE pvcs=$DO_PVCS"
+  echo "Active checks: jobs=$DO_JOBS pods=$DO_PODS configmaps=$DO_CONFIGMAPS deploy_svc=$DO_DEPLOY_SVC knative=$DO_KNATIVE pvcs=$DO_PVCS exposure=$DO_EXPOSURE"
   echo "CrashLoopBackOff restart threshold: $CRASHLOOP_RESTART_THRESHOLD"
   echo "Total findings: **$TOTAL_FINDINGS**"
   echo
@@ -628,8 +861,8 @@ if $EMIT_JSON; then
     --argjson checks "$(jq -n \
         --argjson jobs "$DO_JOBS" --argjson pods "$DO_PODS" \
         --argjson configmaps "$DO_CONFIGMAPS" --argjson deploy_svc "$DO_DEPLOY_SVC" \
-        --argjson knative "$DO_KNATIVE" --argjson pvcs "$DO_PVCS" \
-        '{jobs:$jobs, pods:$pods, configmaps:$configmaps, deploy_svc:$deploy_svc, knative:$knative, pvcs:$pvcs}')" \
+        --argjson knative "$DO_KNATIVE" --argjson pvcs "$DO_PVCS" --argjson exposure "$DO_EXPOSURE" \
+        '{jobs:$jobs, pods:$pods, configmaps:$configmaps, deploy_svc:$deploy_svc, knative:$knative, pvcs:$pvcs, exposure:$exposure}')" \
     --argjson total "$TOTAL_FINDINGS" \
     --argjson summary "$SUMMARY_JSON" \
     --argjson findings "$FINDINGS_JSON_ARRAY" \

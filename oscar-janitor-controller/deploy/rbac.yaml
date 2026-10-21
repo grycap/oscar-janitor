@@ -9,38 +9,61 @@ kind: ClusterRole
 metadata:
   name: oscar-janitor-controller
 rules:
-  # Resources audited/cleaned by the checks in oscar_janitor/checks.py.
-  # "patch"/"update" are needed even on resources we never modify ourselves
-  # (e.g. namespaces, or any Deployment/ConfigMap cluster-wide): kopf writes
-  # its own internal progress-tracking annotations (kopf.zalando.org/...) on
-  # every object it watches via @kopf.on.* / @kopf.timer, regardless of
-  # whether our handler logic actually does anything with that object.
-  # Without these verbs, kopf retries and eventually cancels/escalates
-  # handlers for unrelated objects, which can starve genuine OSCAR-namespace
-  # reconciliations.
+  # Namespaces: kopf timers keep their bookkeeping on the watched object, so
+  # these are the only objects the controller still needs patch/update on. The
+  # Deployment/ConfigMap/Job handlers are stateless @kopf.on.event handlers:
+  # no finalizers, no annotations, hence no patch/update on those kinds.
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["get", "list", "watch", "patch", "update"]
+
+  # DELETE only on the kinds that reconcile.py can actually delete in enforce
+  # mode (_DELETE_BY_KIND). Which of them really get deleted is further
+  # restricted by OSCAR_ENFORCE_ALLOWED_KINDS (default: Job,Pod).
   - apiGroups: [""]
-    resources: ["pods", "configmaps", "services", "persistentvolumeclaims", "endpoints"]
-    verbs: ["get", "list", "watch", "delete", "patch", "update"]
+    resources: ["pods", "configmaps", "services", "persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "patch", "update", "delete"]
   - apiGroups: ["apps"]
     resources: ["deployments"]
-    verbs: ["get", "list", "watch", "delete", "patch", "update"]
+    verbs: ["get", "list", "watch", "patch", "update", "delete"]
   - apiGroups: ["batch"]
     resources: ["jobs"]
-    verbs: ["get", "list", "watch", "delete", "patch", "update"]
+    verbs: ["get", "list", "watch", "delete"]
+
+  # Read-only: needed by the checks, never deleted by the controller.
+  - apiGroups: [""]
+    resources: ["endpoints"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]           # PVC mount detection
+    verbs: ["get", "list"]
+  - apiGroups: ["batch"]
+    resources: ["cronjobs"]               # PVC mount detection
+    verbs: ["get", "list"]
   - apiGroups: ["serving.knative.dev"]
-    resources: ["revisions", "configurations"]
-    verbs: ["get", "list", "watch", "delete", "patch", "update"]
-  # Events, so findings show up via `kubectl describe ns <ns>`.
+    resources: ["services", "configurations", "revisions"]
+    verbs: ["get", "list"]
+  # Exposure checks. A 403 here makes that one check fail loudly (logged) and
+  # the rest of the reconcile carries on.
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "list"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["httproutes"]
+    verbs: ["get", "list"]
+  - apiGroups: ["traefik.io", "traefik.containo.us"]
+    resources: ["middlewares", "ingressroutes"]
+    verbs: ["get", "list"]
+
+  # Events, so findings show up via `kubectl describe <kind>/<name> -n <ns>`.
   # "get" is required because _emit_finding_event() reads an existing Event
   # by its deterministic name first (to decide patch-vs-create for
   # deduplication) before ever calling create/patch.
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["create", "patch", "get"]
-  # kopf's own bookkeeping (progress/state annotations, peering for HA).
+
+  # kopf's own bookkeeping (CRD discovery, peering for HA).
   - apiGroups: ["apiextensions.k8s.io"]
     resources: ["customresourcedefinitions"]
     verbs: ["list", "watch"]

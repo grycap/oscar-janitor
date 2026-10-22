@@ -1,61 +1,37 @@
 oscar-janitor-controller/
 ├── src/oscar_janitor/
 │   ├── __init__.py
-│   ├── config.py         # env vars (equivalent to bash flags/--config); includes
-│   │                      # discovery_label_key, resync_interval_seconds, mode
-│   │                      # (dry-run/enforce), enforce_allowed_kinds (allowlist of
-│   │                      # kinds actually deleted in enforce mode), protect_label_key
-│   │                      # (namespace/resource opt-out label), peering_name
-│   ├── checks.py          # the same 5 checks ported to kubernetes-client Python.
-│   │                      # Jobs: only terminal (Complete/Failed) + real
-│   │                      # completionTime + no own ttlSecondsAfterFinished --
-│   │                      # ignores active/Kueue-suspended Jobs. ConfigMap/
-│   │                      # Deployment/Service matching is done by OSCAR service
-│   │                      # *base name* (via the serving.knative.dev/service label),
-│   │                      # not by exact resource name, since Knative appends
-│   │                      # revision suffixes to the resources it creates.
-│   ├── reconcile.py       # reconcile_namespace(): runs all checks, applies the
-│   │                      # protect-label and enforce_allowed_kinds safeguards,
-│   │                      # and emits one deduplicated Event per resource+reason
-│   │                      # (deterministic name, patch-if-exists/create-if-not),
-│   │                      # attached to the actual flagged resource in its own
-│   │                      # namespace -- not to the (cluster-scoped) Namespace object
-│   └── handlers.py        # kopf entrypoint: @kopf.timer on Namespace objects
-│                          # (periodic full resync, the safety net) + @kopf.on.delete
-│                          # on Deployments/ConfigMaps + @kopf.on.field on Job
-│                          # status.conditions (reactive fast path)
+│   ├── config.py          # env vars (equivalent to the bash flags/--config): discovery
+│   │                      # label, resync interval, event debounce, thresholds, mode
+│   │                      # (dry-run/enforce), enforce_allowed_kinds, protect label,
+│   │                      # PVC system names
+│   ├── checks.py          # the bash checks ported to the kubernetes Python client:
+│   │                      # Jobs (Complete/Failed, finish time, no own TTL, Kueue-suspended
+│   │                      # ignored), Pods, ConfigMap/Deployment/Service matched by
+│   │                      # Knative base name, PVCs (unbound / unmounted), Knative
+│   │                      # revisions, exposure (Ingress, HTTPRoute, IngressRoute,
+│   │                      # Middleware). Findings may be deletable=False.
+│   ├── reconcile.py       # reconcile_namespace(): runs every check in isolation,
+│   │                      # applies protect-label / allow-list / deletable safeguards,
+│   │                      # emits one deduplicated Event per resource on the flagged
+│   │                      # resource itself (not on the Namespace)
+│   └── handlers.py        # kopf entrypoint: @kopf.timer on Namespaces (periodic
+│                          # resync) + stateless @kopf.on.event on Deployments,
+│                          # ConfigMaps (deleted) and Jobs (terminal), debounced
 ├── deploy/
-│   ├── rbac.yaml               # ServiceAccount + ClusterRole + ClusterRoleBinding.
-│   │                          # Grants get/list/watch/delete on the audited kinds,
-│   │                          # PLUS patch/update (kopf's own internal progress-
-│   │                          # tracking annotations need it on every object it
-│   │                          # watches, not just ones we act on) and get/create/
-│   │                          # patch on events (get is required for the dedup
-│   │                          # read-before-write in reconcile.py)
-│   ├── deployment.yaml         # 2 replicas + pod anti-affinity + PodDisruptionBudget,
-│   │                          # non-root securityContext (uid/gid 10001,
-│   │                          # readOnlyRootFilesystem, capabilities dropped),
-│   │                          # startupProbe (generous budget for kopf's slow
-│   │                          # auth+discovery+peering startup) + liveness/
-│   │                          # readinessProbe, imagePullPolicy: IfNotPresent
-│   │                          # (explicit -- ':latest' defaults to Always
-│   │                          # otherwise, breaking `kind load docker-image`)
-│   ├── kopf-peering-crd.yaml   # ClusterKopfPeering/KopfPeering CRDs (from kopf's
-│   │                          # upstream peering.yaml, stripped of its bundled
-│   │                          # example instances -- apply before the Deployment)
-│   └── kopf-peering.yaml       # our ClusterKopfPeering instance ("oscar-janitor"),
-│                              # required for leader election since replicas: 2
-├── Dockerfile                  # non-root user (10001), entrypoint runs kopf with
-│                              # --liveness (health endpoint) and --peering
-│                              # (matches kopf-peering.yaml's name)
+│   ├── rbac.yaml               # ServiceAccount + ClusterRole + Binding. delete only on
+│   │                          # the kinds reconcile.py can delete; read-only on the rest;
+│   │                          # patch/update only on namespaces (kopf timers)
+│   ├── deployment.yaml         # 2 replicas + anti-affinity + PodDisruptionBudget,
+│   │                          # non-root, readOnlyRootFilesystem, startup/liveness/
+│   │                          # readiness probes, imagePullPolicy: IfNotPresent
+│   ├── kopf-peering-crd.yaml   # ClusterKopfPeering/KopfPeering CRDs (apply first)
+│   └── kopf-peering.yaml       # the "oscar-janitor" ClusterKopfPeering instance; REQUIRED,
+│                              # without it every watch-stream stays paused silently
+├── entrypoint.sh               # runs kopf with --peering=oscar-janitor and a different
+│                              # --priority per replica (start time in ms)
+├── Dockerfile                  # python:3.12-slim, non-root uid 10001, ENTRYPOINT entrypoint.sh
 ├── requirements.txt            # kopf + kubernetes client
-└── README.md                    # design (hybrid timer + reactive), mapping table
-                                # from oscar-janitor.sh, enforce-mode safety layers,
-                                # HA/security/health-check notes, Kind deploy
-                                # sequence, and a troubleshooting table covering
-                                # every issue we hit along the way (image not
-                                # loaded into the Kind node, peering CRDs applied
-                                # after the Deployment, startupProbe timing,
-                                # RBAC patch/update gap, RBAC events-get gap,
-                                # and the "no reactive trigger on resource
-                                # creation" timing gotcha)
+├── oscar-janitor.sh            # the Bash audit tool (never deletes)
+├── generate-garbage.sh         # test-resource generator (garbage + healthy controls)
+└── README.md                   # design, safety layers, HA, Kind deploy, troubleshooting

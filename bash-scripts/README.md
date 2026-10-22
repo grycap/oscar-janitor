@@ -8,8 +8,10 @@ Specifically for clusters running OSCAR (https://oscar.grycap.net/)
 
 - Completed invocation Jobs that are old enough to clean up. A Job is only
   flagged if it has actually reached a **terminal state** (`Complete` or
-  `Failed`, read from `status.conditions`) *and* has a real
-  `completionTime` older than the configured TTL. Jobs that are still
+  `Failed`, read from `status.conditions`) *and* its finish time is older
+  than the configured TTL. The finish time is `status.completionTime` for
+  `Complete` Jobs and the `lastTransitionTime` of the `Failed` condition for
+  failed ones (Kubernetes never sets `completionTime` on a failed Job). Jobs that are still
   active, or currently **suspended by Kueue** (`spec.suspend: true`, used by
   OSCAR to hold an invocation until there are free resources to admit it),
   are never misreported as failed. Jobs that already carry their own
@@ -18,9 +20,18 @@ Specifically for clusters running OSCAR (https://oscar.grycap.net/)
 - Residual pods from those jobs (Completed/Failed/Evicted) **and pods stuck in
   CrashLoopBackOff** (detected via `containerStatuses[].state.waiting.reason`,
   not via `status.phase`, since a crashlooping pod still reports as `Running`)
-- ConfigMaps/Deployments/Services without an active OSCAR service behind them
-- Knative Revisions that are no longer the latest in their configuration
-- PVCs without binding in the service namespace
+- ConfigMaps/Deployments/Services without an active OSCAR service behind them.
+  Resources are matched by the OSCAR service *base name*
+  (`serving.knative.dev/service` label), because Knative adds revision
+  suffixes (`foo-00001-deployment`); `kube-root-ca.crt` is ignored. A live
+  Knative service whose ConfigMap is missing is reported separately
+  (*Active Knative service with missing OSCAR ConfigMap*).
+- Knative Revisions that are no longer the latest in their configuration and
+  are not a traffic target
+- PVCs that are not bound, or Bound but not mounted by any workload
+- Orphaned exposure resources: Ingress, Gateway API HTTPRoute and Traefik
+  IngressRoute whose backend Services no longer exist, and Traefik Middleware
+  that no route references (missing CRDs are skipped)
 - (Optional) Cross-check against the OSCAR API (`GET /system/services`) to confirm with certainty which services are still active, instead of relying on heuristics
 
 It can audit a single services namespace (as before) or, with
@@ -105,7 +116,8 @@ cp oscar-janitor.config.example.json my-config.json
     "configmaps": true,
     "deploy_svc": true,
     "knative": true,
-    "pvcs": true
+    "pvcs": true,
+    "exposure": true
   }
 }
 ```
@@ -123,14 +135,17 @@ You can also select what to audit directly via CLI without a file, using `--chec
 
 ### Testing with synthetic garbage
 
-`generate-garbage.sh` creates disposable test resources (old/failed Jobs,
-unbound PVCs, orphaned ConfigMaps, and orphaned Deployments/Services) in
+`generate-garbage.sh` creates disposable test resources (completed/failed Jobs,
+unbound PVCs, orphaned ConfigMaps, Deployments/Services and exposure resources,
+plus healthy *control* resources that must never be reported) in
 `oscar-svc` plus two additional test namespaces
 (`oscar-svc-team-a`, `oscar-svc-team-b`), so `--all-user-namespaces` has
 something real to discover and audit:
 
 ```bash
 ./generate-garbage.sh                      # generate garbage in all 3 namespaces
-./oscar-janitor.sh --all-user-namespaces    # should discover and audit all 3
+./oscar-janitor.sh --all-user-namespaces -j 0   # -j 0: freshly created Jobs/Pods/PVCs count as old
 ./generate-garbage.sh clean-ns              # remove test resources and namespaces
+./generate-garbage.sh exposure              # only Ingress/HTTPRoute/IngressRoute/Middleware cases
+./generate-garbage.sh knative               # opt-in, needs Knative Serving
 ```

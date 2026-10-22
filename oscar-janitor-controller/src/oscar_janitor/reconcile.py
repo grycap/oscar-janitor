@@ -4,8 +4,8 @@ or act (enforce), depending on Config.mode.
 
 This is the direct equivalent of `audit_namespace()` in oscar-janitor.sh --
 same checks, same one-function-per-namespace shape -- except it's called
-both periodically (via @kopf.timer) and reactively (via @kopf.on.delete /
-@kopf.on.field handlers), instead of once per bash script invocation.
+both periodically (via @kopf.timer) and reactively (via the stateless
+@kopf.on.event handlers), instead of once per bash script invocation.
 """
 from datetime import datetime, timezone
 
@@ -17,7 +17,9 @@ from oscar_janitor.checks import (
     find_stale_jobs,
     find_bad_pods,
     find_orphan_configmaps_and_deploy_svc,
-    find_unbound_pvcs,
+    find_pvc_issues,
+    find_obsolete_knative_revisions,
+    find_orphan_exposure,
     is_oscar_services_namespace,
 )
 
@@ -42,6 +44,13 @@ _API_VERSION_BY_KIND = {
     "Deployment": "apps/v1",
     "Service": "v1",
     "PersistentVolumeClaim": "v1",
+    "Ingress": "networking.k8s.io/v1",
+    # Custom resources: Finding.api_version (taken from the object itself)
+    # takes precedence; these are only fallbacks.
+    "HTTPRoute": "gateway.networking.k8s.io/v1",
+    "Middleware": "traefik.io/v1alpha1",
+    "IngressRoute": "traefik.io/v1alpha1",
+    "Revision": "serving.knative.dev/v1",
 }
 
 
@@ -50,6 +59,8 @@ def _clients():
         "core": client.CoreV1Api(),
         "apps": client.AppsV1Api(),
         "batch": client.BatchV1Api(),
+        "custom": client.CustomObjectsApi(),
+        "net": client.NetworkingV1Api(),
     }
 
 
@@ -82,7 +93,7 @@ def _emit_finding_event(core_v1: client.CoreV1Api, f: Finding, event_type: str, 
     now = datetime.now(timezone.utc)
     event_name = f"oscar-janitor-{f.kind.lower()}-{f.name}-finding"[:253]
     involved = client.V1ObjectReference(
-        api_version=_API_VERSION_BY_KIND.get(f.kind, "v1"),
+        api_version=f.api_version or _API_VERSION_BY_KIND.get(f.kind, "v1"),
         kind=f.kind,
         name=f.name,
         namespace=f.namespace,
@@ -147,11 +158,26 @@ def reconcile_namespace(ns: str, cfg: Config, logger):
         logger.debug(f"'{ns}' does not look like an OSCAR services namespace, skipping")
         return
 
+    stale_seconds = cfg.stale_job_days * 86400
+    checks = [
+        ("stale Jobs", lambda: find_stale_jobs(api["batch"], ns, stale_seconds)),
+        ("Pods", lambda: find_bad_pods(api["core"], ns, cfg.crashloop_restart_threshold, stale_seconds)),
+        ("ConfigMaps/Deployments/Services", lambda: find_orphan_configmaps_and_deploy_svc(
+            api["core"], api["apps"], ns, cfg.discovery_label_key, custom=api["custom"])),
+        ("PVCs", lambda: find_pvc_issues(
+            api["core"], api["apps"], api["batch"], ns, stale_seconds, cfg.pvc_system_names)),
+        ("Knative revisions", lambda: find_obsolete_knative_revisions(api["custom"], ns)),
+        ("exposure resources", lambda: find_orphan_exposure(
+            api["core"], api["net"], api["custom"], ns)),
+    ]
     findings: list[Finding] = []
-    findings += find_stale_jobs(api["batch"], ns, cfg.stale_job_days * 86400)
-    findings += find_bad_pods(api["core"], ns, cfg.crashloop_restart_threshold)
-    findings += find_orphan_configmaps_and_deploy_svc(api["core"], api["apps"], ns, cfg.discovery_label_key)
-    findings += find_unbound_pvcs(api["core"], ns)
+    for check_name, run_check in checks:
+        # One failing check (e.g. a missing RBAC verb) must not blind the
+        # others, but the failure is logged loudly instead of swallowed.
+        try:
+            findings += run_check()
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[{ns}] check '{check_name}' failed: {exc}")
 
     if not findings:
         logger.debug(f"[{ns}] no findings")
@@ -165,7 +191,7 @@ def reconcile_namespace(ns: str, cfg: Config, logger):
             continue
 
         message = f"{f.category}: {f.resource} -- {f.detail}"
-        will_delete = cfg.mode == "enforce" and f.kind in cfg.enforce_allowed_kinds
+        will_delete = cfg.mode == "enforce" and f.kind in cfg.enforce_allowed_kinds and f.deletable
 
         logger.warning(f"[{ns}] {message}")
         _emit_finding_event(
@@ -182,6 +208,10 @@ def reconcile_namespace(ns: str, cfg: Config, logger):
                 f"[{ns}] {f.resource}: kind='{f.kind}' not in enforce_allowed_kinds "
                 f"({','.join(cfg.enforce_allowed_kinds)}), reporting only"
             )
+            continue
+
+        if not f.deletable:
+            logger.debug(f"[{ns}] {f.resource}: finding is marked non-deletable, reporting only")
             continue
 
         delete_fn = _DELETE_BY_KIND.get(f.kind)

@@ -9,14 +9,17 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY src/ ./src/
+COPY entrypoint.sh ./entrypoint.sh
 ENV PYTHONPATH=/app/src
 
-RUN chown -R janitor:janitor /app
+# chmod here, so the image works even if the checkout lost the executable bit.
+RUN chmod 0755 /app/entrypoint.sh && chown -R janitor:janitor /app
 USER 10001:10001
 
-# kopf handles SIGTERM gracefully; runs as a foreground long-lived process.
-# --liveness exposes a health endpoint for the Deployment's livenessProbe.
-# --peering enables leader election across replicas (see deploy/kopf-peering.yaml).
-ENTRYPOINT ["kopf", "run", "-m", "oscar_janitor.handlers", "--all-namespaces", \
-            "--liveness=http://0.0.0.0:8080/healthz", \
-            "--peering=oscar-janitor"]
+# entrypoint.sh runs kopf as a foreground long-lived process (exec, so kopf is
+# PID 1 and handles SIGTERM gracefully) with:
+#   --liveness   health endpoint for the Deployment's probes
+#   --peering    leader election across replicas (see deploy/kopf-peering.yaml)
+#   --priority   a DIFFERENT value per replica (start time in ms); with equal
+#                priorities kopf pauses every replica, including itself.
+ENTRYPOINT ["/app/entrypoint.sh"]

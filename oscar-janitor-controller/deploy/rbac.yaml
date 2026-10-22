@@ -22,10 +22,10 @@ rules:
   # restricted by OSCAR_ENFORCE_ALLOWED_KINDS (default: Job,Pod).
   - apiGroups: [""]
     resources: ["pods", "configmaps", "services", "persistentvolumeclaims"]
-    verbs: ["get", "list", "watch", "patch", "update", "delete"]
+    verbs: ["get", "list", "watch", "delete"]
   - apiGroups: ["apps"]
     resources: ["deployments"]
-    verbs: ["get", "list", "watch", "patch", "update", "delete"]
+    verbs: ["get", "list", "watch", "delete"]
   - apiGroups: ["batch"]
     resources: ["jobs"]
     verbs: ["get", "list", "watch", "delete"]

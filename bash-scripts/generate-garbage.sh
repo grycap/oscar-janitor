@@ -15,7 +15,7 @@
 #   ./generate-garbage.sh deploy    # only orphaned Deployment/Service (+ discovery label)
 #   ./generate-garbage.sh images    # only images
 #   ./generate-garbage.sh services  # only the healthy control service (must NOT be reported)
-#   ./generate-garbage.sh exposure  # only orphaned Ingress/HTTPRoute/Middleware (+ their controls)
+#   ./generate-garbage.sh exposure  # only orphaned Ingress/HTTPRoute/IngressRoute/Middleware (+ their controls)
 #   ./generate-garbage.sh knative   # OPT-IN, not part of "all": real Knative Services
 #                                   # (degraded service, revision rollover, traffic split)
 #   ./generate-garbage.sh clean     # deletes the generated resources (namespaces are kept)
@@ -48,7 +48,7 @@ ensure_namespace() {
   fi
 }
 
-# ── CLEANUP of what has been generated ───────────────────────────────────
+# ── CLEANUP of generated resources ────────────────────────────
 if [ "$TARGET" == "clean" ] || [ "$TARGET" == "clean-ns" ]; then
   echo "Deleting test resources in: ${NAMESPACES[*]}..."
   for ns in "${NAMESPACES[@]}"; do
@@ -93,7 +93,7 @@ done
 
 # ── 1. JOBS ───────────────────────────────────────────────────
 if [ "$TARGET" == "all" ] || [ "$TARGET" == "jobs" ]; then
-sep "1. Completed and failed jobs"
+sep "1. Completed and failed Jobs"
 for ns in "${NAMESPACES[@]}"; do
 info "Namespace: $ns"
 # Job that completes correctly
@@ -115,7 +115,7 @@ spec:
       containers:
         - name: worker
           image: busybox:latest
-          command: ["sh", "-c", "echo 'Job completado OK'; sleep 2"]
+          command: ["sh", "-c", "echo 'Job completed OK'; sleep 2"]
 EOF
 ok "Job completed #1 created ($ns)"
 kubectl apply -f - <<EOF
@@ -136,7 +136,7 @@ spec:
       containers:
         - name: worker
           image: busybox:latest
-          command: ["sh", "-c", "echo 'Otro job completado'; sleep 1"]
+          command: ["sh", "-c", "echo 'Another job completed'; sleep 1"]
 EOF
 ok "Job completed #2 created ($ns)"
 # Job that fails
@@ -159,7 +159,7 @@ spec:
       containers:
         - name: worker
           image: busybox:latest
-          command: ["sh", "-c", "echo 'Este job va a fallar'; exit 1"]
+          command: ["sh", "-c", "echo 'This job is going to fail'; exit 1"]
 EOF
 ok "Job failed #1 created ($ns)"
 done
@@ -173,7 +173,7 @@ fi
 
 # ── 2. PVCs ───────────────────────────────────────────────────
 if [ "$TARGET" == "all" ] || [ "$TARGET" == "pvcs" ]; then
-sep "2. PVCs without an associated POD"
+sep "2. PVCs without an associated Pod"
 for ns in "${NAMESPACES[@]}"; do
 info "Namespace: $ns"
 # PVC in Pending state (StorageClass doesn't exist — never bound)
@@ -277,9 +277,9 @@ metadata:
   labels:
     oscar-cleanup-test: "true"
 data:
-  funcion: "oscar-deleted-function-$i"
+  function: "oscar-function-deleted-$i"
   date: "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  status: "orphaned"
+  state: "orphaned"
 EOF
 ok "Orphaned ConfigMap #$i created ($ns)"
 done
@@ -337,7 +337,7 @@ metadata:
     oscar-cleanup-test: "true"
 spec:
   selector:
-    app: no-existe-ningun-pod-con-esta-label
+    app: no-pod-has-this-label
   ports:
     - port: 80
       targetPort: 8080
@@ -487,6 +487,11 @@ for g in traefik.io traefik.containo.us; do
 done
 info "Gateway API HTTPRoute CRD: $($HR_CRD && echo present || echo 'absent (HTTPRoute cases skipped)')"
 info "Traefik Middleware CRD:    ${MW_API:-absent (Middleware cases skipped)}"
+IR_API=""
+for g in traefik.io traefik.containo.us; do
+  if kubectl get crd "ingressroutes.$g" >/dev/null 2>&1; then IR_API="$g"; break; fi
+done
+info "Traefik IngressRoute CRD:  ${IR_API:-absent (IngressRoute cases skipped)}"
 for ns in "${NAMESPACES[@]}"; do
 info "Namespace: $ns"
 # The 'ok' cases need a live backend: make sure the control service exists.
@@ -613,6 +618,57 @@ spec:
           port: 80
 EOF
 ok "HTTPRoutes created ($ns): garbage-hr-orphan (REPORTED), garbage-hr-ok, garbage-hr-external (not reported)"
+fi
+if [ -n "$IR_API" ]; then
+# IngressRoute whose only backend does not exist -> REPORTED; one with a live
+# backend (garbage-ok-svc) and one pointing to a TraefikService -> NOT reported.
+kubectl apply -f - <<EOF
+apiVersion: $IR_API/v1alpha1
+kind: IngressRoute
+metadata:
+  name: garbage-ir-orphan
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+spec:
+  routes:
+    - match: Host(\`garbage-ir-orphan.$ns.example.test\`)
+      kind: Rule
+      services:
+        - name: garbage-gone-svc
+          port: 80
+---
+apiVersion: $IR_API/v1alpha1
+kind: IngressRoute
+metadata:
+  name: garbage-ir-ok
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+spec:
+  routes:
+    - match: Host(\`garbage-ir-ok.$ns.example.test\`)
+      kind: Rule
+      services:
+        - name: garbage-ok-svc
+          port: 80
+---
+apiVersion: $IR_API/v1alpha1
+kind: IngressRoute
+metadata:
+  name: garbage-ir-traefikservice
+  namespace: $ns
+  labels:
+    oscar-cleanup-test: "true"
+spec:
+  routes:
+    - match: Host(\`garbage-ir-tsvc.$ns.example.test\`)
+      kind: Rule
+      services:
+        - name: some-traefik-service
+          kind: TraefikService
+EOF
+ok "IngressRoutes created ($ns): garbage-ir-orphan (REPORTED), garbage-ir-ok, garbage-ir-traefikservice (not reported)"
 fi
 if [ -n "$MW_API" ]; then
 kubectl apply -f - <<EOF
@@ -747,7 +803,7 @@ else
 fi
 fi
 
-# ── Resumen ───────────────────────────────────────────────────
+# ── Summary ───────────────────────────────────────────────────
 echo ""
 echo "┌────────────────────────────────────────────────────────┐"
 echo "│  Garbage generated in: ${NAMESPACES[*]}"
@@ -764,6 +820,6 @@ echo "  · Everything just generated is RECENT. With the default threshold (-j 3
 echo "    age-based findings (Jobs, Pods, unmounted PVCs) must NOT show up yet:"
 echo "    that is a negative control. Run oscar-janitor.sh -j 0 to see them now."
 echo "  · garbage-ok-svc*, garbage-pvc-mounted, garbage-ing-ok, garbage-ing-mixed,"
-echo "    garbage-hr-ok/-external and garbage-mw-used are controls: they must never"
+echo "    garbage-hr-ok/-external, garbage-ir-ok/-traefikservice and garbage-mw-used are controls: they must never"
 echo "    appear in a report."
 echo ""

@@ -14,7 +14,8 @@
 # 4. Synchronous invocation Deployments/Services without an associated Service ConfigMap
 # 5. Knative revisions that are no longer the latest in their configuration
 # 6. PVCs that are not bound or mounted in the service namespace
-# 7. (Optional) Cross-reference with the OSCAR API (/system/services) to know for sure which services are still active
+# 7. Orphaned exposure resources: Ingress, HTTPRoute, IngressRoute, Traefik Middleware
+# 8. (Optional) Cross-reference with the OSCAR API (/system/services) to know for sure which services are still active
 #
 # It can audit a single services namespace (-s/--services-namespace, as
 # before) OR, with --all-user-namespaces, auto-discover and iterate over
@@ -277,6 +278,14 @@ FINDINGS="$OUTPUT_DIR/.findings.tsv"
 FINDINGS_JSONL="$OUTPUT_DIR/.findings.jsonl"
 : > "$FINDINGS"
 : > "$FINDINGS_JSONL"
+# Human-readable age from seconds: "5 hours" below one day, "3 days" otherwise.
+fmt_age() {
+  local s="$1"
+  if (( s < 3600 )); then echo "$(( s / 60 )) minutes"
+  elif (( s < 86400 )); then echo "$(( s / 3600 )) hours"
+  else echo "$(( s / 86400 )) days"; fi
+}
+
 add_finding() {
  # $1 category, $2 namespace, $3 resource, $4 detail, $5 command
   printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" >> "$FINDINGS"
@@ -352,10 +361,12 @@ audit_namespace() {
     #      is enabled, to hold invocations until there are free resources to
     #      admit them -- those have no completionTime/conditions and must
     #      NOT be reported as "Failed").
-    #   2. It has a real status.completionTime (never falls back to
+    #   2. It has a real finish time: status.completionTime for Complete Jobs;
+    #      for Failed Jobs (which NEVER get completionTime) the
+    #      lastTransitionTime of the Failed condition. It never falls back to
     #      startTime, which would misreport a still-running/suspended Job's
-    #      start as if it were a finish).
-    #   3. That completionTime is older than the configured TTL
+    #      start as if it were a finish.
+    #   3. That finish time is older than the configured TTL
     #      (stale-job-days).
     #   4. It is not already covered by its own retention policy, i.e.
     #      spec.ttlSecondsAfterFinished is unset -- if it IS set, Kubernetes
@@ -367,9 +378,8 @@ audit_namespace() {
       [[ -z "$name" ]] && continue
       [[ -z "$age" || "$age" == "null" ]] && continue
       if [[ "$age" -gt "$STALE_SECONDS" ]]; then
-        age_days=$(( age / 86400 ))
         add_finding "Final invocation job ($status)" "$SVC_NS" "job/$name" \
-          "Completed $age_days days ago ($completion) -- consider setting JOB_TTL_SECONDS_AFTER_FINISHED in the OSCAR worker to automate this" \
+          "$status $(fmt_age "$age") ago ($completion) -- consider setting JOB_TTL_SECONDS_AFTER_FINISHED in the OSCAR worker to automate this" \
           "kubectl delete job $name -n $SVC_NS"
       fi
     done < <($KCTL get job -n "$SVC_NS" -o json 2>/dev/null | jq -r --argjson now "$NOW_EPOCH" '
@@ -380,7 +390,10 @@ audit_namespace() {
         | ( [$conds[] | select(.type == "Failed"   and .status == "True")] | length > 0 ) as $cond_failed
         | ( $cond_complete or ((.status.succeeded // 0) > 0) ) as $is_complete
         | select($is_complete or $cond_failed)
-        | ((.status.completionTime // "")) as $completion
+        | ( if $is_complete
+              then (.status.completionTime // "")
+              else ( [$conds[] | select(.type == "Failed" and .status == "True") | .lastTransitionTime] | max // "" )
+            end ) as $completion
         | select($completion != "")
         | ($completion | try fromdateiso8601 catch null) as $comp_epoch
         | select($comp_epoch != null)
@@ -419,7 +432,7 @@ audit_namespace() {
         [[ -z "$pod_age" || "$pod_age" == "-" ]] && continue
         [[ "$pod_age" -le "$STALE_SECONDS" ]] && continue
         add_finding "Residual invocation Pod ($phase${reason:+/$reason})" "$SVC_NS" "pod/$name" \
-          "Terminated $(( pod_age / 86400 )) days ago -- Terminated Pod from an OSCAR execution that still exists" \
+          "Terminated $(fmt_age "$pod_age") ago -- Terminated Pod from an OSCAR execution that still exists" \
           "kubectl delete pod $name -n $SVC_NS"
       elif [[ "$waiting_reason" == "CrashLoopBackOff" && "$restarts" -ge "$CRASHLOOP_RESTART_THRESHOLD" ]]; then
         add_finding "Pod stuck in CrashLoopBackOff" "$SVC_NS" "pod/$name" \
@@ -639,7 +652,7 @@ audit_namespace() {
   fi
 
   # -------------------------------------------------------------------
-  # 7. Orphaned exposure resources: Ingress, Gateway API HTTPRoute and
+  # 7. Orphaned exposure resources: Ingress, Gateway API HTTPRoute, Traefik IngressRoute and
   #    Traefik Middleware left behind by a badly deleted OSCAR service.
   #
   #    Conservative rules (same as checks.py):
@@ -698,6 +711,33 @@ audit_namespace() {
               | select(($local | length) > 0 and $ext == 0
                        and ([ $local[] | select(. as $x | $svcs | index($x)) ] | length) == 0)
               | [.metadata.name, ($local | unique | join(","))] | @tsv' <<< "$HR_JSON" 2>/dev/null)
+        fi
+      fi
+
+      # --- Traefik IngressRoute ------------------------------------------
+      # Same rule as Ingress/HTTPRoute: orphan if every referenced Service is in
+      # this namespace and none exists. TraefikService and cross-namespace refs
+      # cannot be verified, so those routes are kept.
+      local IRB_GROUP="" IRB_JSON=""
+      for g in traefik.io traefik.containo.us; do
+        if $KCTL get crd "ingressroutes.$g" >/dev/null 2>&1; then IRB_GROUP="$g"; break; fi
+      done
+      if [[ -n "$IRB_GROUP" ]]; then
+        IRB_JSON=$($KCTL get "ingressroutes.$IRB_GROUP" -n "$SVC_NS" -o json 2>/dev/null) || IRB_JSON=""
+        if [[ -n "$IRB_JSON" ]]; then
+          while IFS=$'\t' read -r xname xbackends; do
+            [[ -z "$xname" ]] && continue
+            add_finding "IngressRoute with no existing backend Service" "$SVC_NS" "ingressroute/$xname" \
+              "Backend Service(s) $xbackends do not exist -- possible leftover from a partially deleted exposed service" \
+              "kubectl get ingressroute.$IRB_GROUP $xname -n $SVC_NS -o yaml   # review before deleting"
+          done < <(jq -r --arg ns "$SVC_NS" --argjson svcs "$EXP_SVC_JSON" '
+              .items[]
+              | [ .spec.routes[]?.services[]? ] as $refs
+              | [ $refs[] | select((.kind // "Service") == "Service" and (.namespace // $ns) == $ns) | .name ] as $local
+              | ([ $refs[] | select((.kind // "Service") != "Service" or (.namespace // $ns) != $ns) ] | length) as $unv
+              | select(($local | length) > 0 and $unv == 0
+                       and ([ $local[] | select(. as $x | $svcs | index($x)) ] | length) == 0)
+              | [.metadata.name, ($local | unique | join(","))] | @tsv' <<< "$IRB_JSON" 2>/dev/null)
         fi
       fi
 

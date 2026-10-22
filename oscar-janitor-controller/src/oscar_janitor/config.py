@@ -47,6 +47,21 @@ class Config:
     # from a delete event (e.g. a Job aging past its TTL).
     resync_interval_seconds: int = _int("OSCAR_RESYNC_INTERVAL_SECONDS", 600)
 
+    # Minimum seconds between two event-triggered reconciles of the SAME
+    # namespace (leading-edge debounce: deleting 10 ConfigMaps at once must
+    # not trigger 10 full reconciles). Anything skipped is still picked up by
+    # the periodic resync.
+    event_debounce_seconds: int = _int("OSCAR_EVENT_DEBOUNCE_SECONDS", 5)
+
+    # PVCs that belong to the OSCAR platform itself (comma-separated names).
+    # They are mounted by the services but would look "unmounted" in a
+    # namespace with no services, so they are never reported as unmounted.
+    pvc_system_names: frozenset = frozenset(
+        n.strip()
+        for n in os.environ.get("OSCAR_PVC_SYSTEM_NAMES", "oscar-pvc").split(",")
+        if n.strip()
+    )
+
     # "dry-run" (default): only reports findings as Kubernetes Events, never
     # deletes anything -- same safety philosophy as oscar-janitor.sh.
     # "enforce": actually deletes what the checks flag, subject to the

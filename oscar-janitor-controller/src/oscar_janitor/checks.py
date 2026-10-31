@@ -354,7 +354,10 @@ def find_pvc_issues(
       * "Unmounted PVC": Bound, older than stale_seconds, and not referenced
         by any Pod/Deployment/StatefulSet/Job/CronJob of the namespace (e.g.
         left behind when the Job that used it finished). PVCs named in
-        system_names (the OSCAR platform PVC) are never reported.
+        system_names (the OSCAR platform PVC) are never reported as unmounted.
+        If one of them is not Bound it is still reported as "Unbound PVC",
+        because a Pending platform PVC is a real problem (e.g. the NFS
+        provisioner has no space left), but it is never deletable.
 
     Unmounted findings are deletable=False: deleting a PVC may destroy data,
     so they are report-only even in enforce mode. The workload listing is
@@ -377,6 +380,7 @@ def find_pvc_issues(
                 kind="PersistentVolumeClaim",
                 name=name,
                 labels=labels,
+                deletable=name not in system_names,
             ))
             continue
 

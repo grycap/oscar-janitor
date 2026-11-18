@@ -10,7 +10,7 @@ This is a **hybrid** controller, not a pure event reactor:
 1. **Periodic resync** (`@kopf.timer` on `Namespace` objects, every
    `OSCAR_RESYNC_INTERVAL_SECONDS`) runs the full set of checks against
    every OSCAR services namespace. This is the safety net: some garbage
-   (e.g. a Job that has aged past its TTL) doesn't originate from any single
+   (e.g. a Job that has aged past OSCAR_STALE_JOB_DAYS) doesn't originate from any single
    Kubernetes event, it just accumulates over time, so it needs a sweep.
    This is the direct equivalent of running
    `oscar-janitor.sh --all-user-namespaces` on a cron.
@@ -101,7 +101,7 @@ Recommended rollout: deploy in `dry-run`, watch
 `kubectl get events -A --field-selector reason=OscarJanitorFinding -w` for a
 while, and only then switch `OSCAR_JANITOR_MODE` to `enforce` -- starting
 with the default allowlist (`Job,Pod`), before ever adding
-`Deployment`/`PersistentVolumeClaim` to it.
+any other kind to it.
 
 ## High availability / leader election
 
@@ -197,20 +197,22 @@ kubectl describe job garbage-job-completed-1 -n oscar-svc   # example
 
 Findings are also logged (`logger.warning(...)`), so `kubectl logs` works
 as a reliable fallback regardless of any Event/namespace subtlety --
-useful as the first thing to check when in doubt.
+useful as the first thing to check when in doubt. When selecting pods by
+label (`-l`), add `--tail=-1`: otherwise `kubectl logs` shows only the last
+10 lines of each pod.
 
 ## Troubleshooting
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `kubectl get pods -n oscar` shows `ImagePullBackOff` / `ErrImageNeverPull` | Image built with `docker build` but never loaded into the Kind node | `kind load docker-image oscar-janitor-controller:latest --name <cluster-name>`, then `kubectl rollout restart deployment/oscar-janitor-controller -n oscar` |
-| Pod in `CrashLoopBackOff`, logs mention `ClusterKopfPeering` / `the CRD ... is not registered` | `deploy/kopf-peering-crd.yaml` / `kopf-peering.yaml` not applied before the Deployment | Apply both (step 4 above), then restart the Deployment |
 | Pod `Running`, no crash, but no findings anywhere | Test resources don't actually look like an OSCAR namespace to the discovery heuristic, or nothing has crossed the TTL yet | Confirm the namespace has a Deployment labeled `serving.knative.dev/service` (`generate-garbage.sh deploy` creates one); check `OSCAR_STALE_JOB_DAYS` isn't higher than how old your test Jobs actually are |
-| Findings logged (`kubectl logs`) but no Events visible | Looking for them on the wrong object/namespace | Events are per-resource now (see above) -- `kubectl get events -n <ns>` without the `Namespace`-object assumption, or `kubectl describe <kind>/<name> -n <ns>` |
+| Findings logged (`kubectl logs`) but no Events visible | Looking for them on the wrong object/namespace | Events are attached to each flagged resource (see above) -- `kubectl get events -n <ns>`, or `kubectl describe <kind>/<name> -n <ns>` |
 | Pod restarts once early on (`Restart Count: 1`), events show `Liveness probe failed: ... connection refused` followed by `Killing` | kopf's startup (auth + API discovery + peering handshake) can take 60-90s; a short `initialDelaySeconds` on the liveness probe can kill it mid-init | Already fixed via a `startupProbe` in `deploy/deployment.yaml` (liveness/readiness are only evaluated after it succeeds) -- if you generated your manifests before this fix, re-`kubectl apply -f deploy/deployment.yaml` |
 | Logs show `Possibly conflicting operators with the same priority: [<Peer ...>]`, repeated every ~30s, and no `finding(s)` lines ever appear | Two live replicas with the **same priority** (`priority=0` in the peer list): kopf pauses all of them, including itself. A single warning right after a rollout is normal (the old pod's entry expires after `lifetime=60s`) | Make sure the image runs `entrypoint.sh` (distinct `--priority` per replica). As an immediate workaround: `kubectl scale deploy oscar-janitor-controller -n oscar --replicas=1` |
 | Logs full of `Forbidden ... cannot patch resource "..."` on objects unrelated to OSCAR (`kube-system`, `knative-serving`, `minio`, `default`...), sometimes followed by `Handler '...' is cancelled. Will escalate.` | Persistent kopf handlers (`on.delete`, `on.field`) make kopf write finalizers / progress annotations on every object it watches. This controller uses stateless `@kopf.on.event` handlers for Deployments, ConfigMaps and Jobs, so only `namespaces` keep `patch`/`update` in `deploy/rbac.yaml`. If this error comes back, a persistent handler was added somewhere | Prefer making the new handler `on.event`; otherwise add `patch`/`update` for that resource in `deploy/rbac.yaml` and `kubectl apply` it again (no image rebuild or pod restart needed) |
 | `kubectl describe <kind>/<name> -n <ns>` shows `Events: <none>` for a resource you just created (e.g. testing `generate-garbage.sh configmaps` in isolation) | No reactive handler exists for *creation* of ConfigMaps/Deployments/PVCs -- only for their *deletion*, and for Job state transitions (Complete/Failed). A newly created orphaned resource is only picked up on the next periodic resync tick (up to `OSCAR_RESYNC_INTERVAL_SECONDS`, 600s/10min by default) | Either wait for the next tick, delete/recreate any resource in that namespace to trigger a reactive reconcile (e.g. `kubectl delete configmap x -n ns`, which reconciles the whole namespace, not just `x`), or lower `OSCAR_RESYNC_INTERVAL_SECONDS` for testing (plain env var change, no rebuild) |
+| Right after deleting an OSCAR service, `Service with no associated Deployment/endpoints` (or similar) findings appear for resources that disappear a few seconds later | The reactive handler reconciles the namespace as soon as the deletion event arrives, before Knative has finished tearing down the service's revision resources | Known limitation: the warnings are transient and nothing is deleted (`Service`/`Deployment` are not in the default allowlist). A future version could require a finding to persist across two reconciles before publishing it |
 | `Forbidden` errors in the logs when listing/deleting a resource | RBAC not applied, or applied after the Deployment already started with a stale token | Re-apply `deploy/rbac.yaml`, then restart the Deployment |
 | Pod `Running`, `/healthz` answers 200, but the log stops after `Initial authentication has finished` and no timer/handler ever runs | The `ClusterKopfPeering` object named in `--peering` does not exist (only the CRDs do). kopf starts every watch-stream paused (`Pausing the watch-stream ... (blockers: oscar-janitor@None)`, visible only with `KOPF_RUN_VERBOSE=true`) and resumes when the object is created | `kubectl apply -f deploy/kopf-peering.yaml` (no restart needed) |
 | Deployments/ConfigMaps/Jobs still carry `kopf.zalando.org/KopfFinalizerMarker` after upgrading from a version that used `@kopf.on.delete`, and `kubectl delete` on them hangs | The old persistent handlers added the finalizer; the new stateless `on.event` handlers never add one, but nothing removes the old ones (kopf could try, but it needs `patch`, which the new `rbac.yaml` no longer grants on those kinds) | One-off cleanup, **before** starting the new controller: `for kind in deployments configmaps jobs; do kubectl get "$kind" -A -o json \| jq -r '.items[] \| select((.metadata.finalizers // []) \| index("kopf.zalando.org/KopfFinalizerMarker")) \| "\(.metadata.namespace) \(.metadata.name)"' \| while read -r ns name; do rest=$(kubectl get "$kind" "$name" -n "$ns" -o json \| jq -c '(.metadata.finalizers // []) - ["kopf.zalando.org/KopfFinalizerMarker"]'); kubectl patch "$kind" "$name" -n "$ns" --type=merge -p "{\"metadata\":{\"finalizers\":$rest}}"; done; done` |
@@ -225,22 +227,19 @@ kopf run -m oscar_janitor.handlers --all-namespaces
 # requires a working kubeconfig pointing at your test cluster
 ```
 
-## Notes for the thesis writeup
+## Design notes
 
-- This intentionally keeps `oscar-janitor.sh` as a complementary tool
-  rather than deleting it: it's a better fit for an admin who wants a
-  human-readable point-in-time report before manually deciding what to
-  clean up, which the controller (by design) doesn't produce.
-- The `resyncPeriod` + event-handler combination mirrors exactly how
-  `client-go`/`controller-runtime` informers work under the hood (a watch
-  stream plus a periodic full list as a safety net against missed events),
-  which is worth calling out explicitly as the justification for not
-  building a pure event-only reactor.
-- Still open as "future work" if there's time left in the thesis: a CRD to
-  configure per-namespace overrides instead of one global env-var config,
-  and Prometheus metrics for findings/cleanups (kopf exposes hooks for
-  custom metrics, but nothing is wired up yet in this skeleton).
-- Not yet covered: a test suite. `checks.py` is pure functions given
-  `kubernetes.client` objects, so unit tests with mocked API responses are
-  the natural next step, and the scenarios in `generate-garbage.sh` are a
-  ready-made source of test fixtures to port.
+- `oscar-janitor.sh` is kept as a complementary tool: it produces a
+  human-readable point-in-time report, which the controller does not.
+- Combining a periodic resync with event handlers mirrors how
+  `client-go`/`controller-runtime` informers work: a watch stream plus a
+  periodic full list as a safety net against missed events.
+
+## Future work
+
+- A CRD for per-namespace configuration instead of global environment
+  variables.
+- Prometheus metrics for findings and deletions.
+- Unit tests for `checks.py` with mocked API responses, using the scenarios
+  of `generate-garbage.sh` as fixtures.
+- The OSCAR Manager API cross-check (see "Mapping from oscar-janitor.sh").
